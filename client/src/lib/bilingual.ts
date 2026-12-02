@@ -5,34 +5,42 @@
  * Text fields can be either:
  * - String (when language === "en") - backward compatible
  * - Bilingual object {"en": "...", "ar": "..."} (when language === "ar" or "both")
+ * - Partial object {"en": "..."} or {"ar": "..."}
  * 
- * These helpers extract the appropriate text based on user language preference.
+ * Use label["ar"] || label["en"] based on active language.
  */
 
-export type BilingualText = string | { en: string; ar: string };
+export type BilingualText = string | { en?: string; ar?: string; label?: BilingualText };
 export type UserLanguage = "en" | "ar";
 
 /**
  * Extract text from bilingual field based on user's language preference.
+ * Prefers the requested language, falls back to the other.
  * 
- * @param field - Can be string or bilingual object
+ * @param field - Can be string or bilingual object (en/ar keys)
  * @param userLang - User's preferred language ("en" or "ar")
- * @returns The text in the requested language, or fallback to English
+ * @returns The text in the requested language, or fallback
  */
 export function getText(field: BilingualText | null | undefined, userLang: UserLanguage = "en"): string {
   if (!field) return "";
   
   // If it's already a string, return as-is (backward compatible)
   if (typeof field === "string") {
-    return field;
+    return field.trim();
+  }
+  if (field.label != null) {
+    const label = getText(field.label, userLang);
+    if (label) return label;
   }
   
-  // If it's a bilingual object, return the requested language
-  if (typeof field === "object" && "en" in field && "ar" in field) {
-    return userLang === "ar" ? field.ar : field.en;
+  // If it's a language-key object: use label["ar"] || label["en"] based on active language
+  if (typeof field === "object" && field !== null && ("en" in field || "ar" in field)) {
+    const obj = field as { en?: string; ar?: string };
+    const other = userLang === "ar" ? "en" : "ar";
+    const text = (value: unknown) => typeof value === "string" ? value.trim() : "";
+    return text(obj[userLang]) || text(obj[other]);
   }
   
-  // Fallback
   return "";
 }
 
@@ -58,11 +66,12 @@ export function getTextArray(fields: BilingualText[] | null | undefined, userLan
  */
 export function getUserLanguagePreference(planLanguage: string, overrideLang?: UserLanguage): UserLanguage {
   if (overrideLang) return overrideLang;
-  
-  // If plan is Arabic-only, prefer Arabic
-  if (planLanguage === "ar") return "ar";
-  
-  // Default to English for "en" and "both"
+
+  const normalized = (planLanguage ?? "").trim().toLowerCase();
+  // Arabic-only plans (API "ar" or UI "Arabic")
+  if (normalized === "ar" || normalized === "arabic") return "ar";
+
+  // Default to English for "en", "both", "Bilingual", and English
   return "en";
 }
 
@@ -153,12 +162,14 @@ export function getBothLanguages(field: BilingualText | null | undefined): { en:
     return { en: field, ar: field };
   }
   
-  // If it's a bilingual object, return both languages
-  if (typeof field === "object" && "en" in field && "ar" in field) {
-    return { en: field.en || "", ar: field.ar || "" };
+  if (typeof field === 'object' && field.label != null) return getBothLanguages(field.label);
+
+  // If it's a language-key object (full or partial)
+  if (typeof field === "object" && field !== null && ("en" in field || "ar" in field)) {
+    const obj = field as { en?: string; ar?: string };
+    return { en: obj.en ?? "", ar: obj.ar ?? "" };
   }
   
-  // Fallback
   return { en: "", ar: "" };
 }
 
@@ -171,9 +182,10 @@ export function getBothLanguages(field: BilingualText | null | undefined): { en:
 export function getBothLanguagesArray(fields: Array<BilingualText | { en: string; ar: string } | string> | null | undefined): Array<{ en: string; ar: string }> {
   if (!fields || !Array.isArray(fields)) return [];
   return fields.map(field => {
-    // If it's already a bilingual object with en/ar, use it directly
-    if (typeof field === 'object' && field !== null && 'en' in field && 'ar' in field) {
-      return { en: field.en || '', ar: field.ar || '' };
+    // If it's a language-key object (full or partial)
+    if (typeof field === 'object' && field !== null && ('en' in field || 'ar' in field)) {
+      const obj = field as { en?: string; ar?: string };
+      return { en: obj.en ?? '', ar: obj.ar ?? '' };
     }
     // If it's a string, check if it's in combined format "English / Arabic"
     if (typeof field === 'string') {

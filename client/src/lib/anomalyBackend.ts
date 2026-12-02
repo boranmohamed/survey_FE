@@ -1,13 +1,21 @@
+import { plannerPayload } from "./plannerPayload";
+import { defaultBackendBaseUrl } from "./backendBaseUrl";
 import { api, type GenerateSurveyResponse } from "@shared/routes";
 import { type GenerateSurveyRequest } from "@shared/schema";
+import {
+  fetchGeneration,
+  generationFailureMessage,
+  requireGenerationCapability,
+} from "./generationReliability";
 import { handlePromptValidationError } from "./promptValidationError";
+import { plannerIdentity, plannerRequestHeaders, throwIfMemoryDecisionRequired } from "./surveyMemory";
 import { getText, getUserLanguagePreference } from "./bilingual";
 
 /**
  * Anomaly backend integration (Python/FastAPI).
  *
  * Why this file exists:
- * - We want the UI to be able to call an external backend (running on `192.168.2.6:9092`)
+ * - We want the UI to be able to call an external backend
  *   without mixing URL-building and response-shape guessing inside React components.
  * - We keep parsing/normalization here so the rest of the app can rely on the existing
  *   `GeneratedSurveyResponse` shape used by `BlueprintReview`.
@@ -15,15 +23,14 @@ import { getText, getUserLanguagePreference } from "./bilingual";
  * Configure the backend base URL:
  * - Set `VITE_ANOMALY_API_BASE_URL` in a `client/.env` file (Vite reads env vars from `client/`).
  * - Example values:
- *   - `VITE_ANOMALY_API_BASE_URL=http://192.168.2.6:9092/anomaly`
- *   - `VITE_ANOMALY_API_BASE_URL=http://192.168.2.6:9092`
+ *   - `VITE_ANOMALY_API_BASE_URL=http://your-backend-host:8000/anomaly`
+ *   - `VITE_ANOMALY_API_BASE_URL=http://your-backend-host:8000`
  */
 
-// Default backend URL - can be overridden with VITE_ANOMALY_API_BASE_URL environment variable
-// If your backend uses the /anomaly prefix, keep it. Otherwise, remove /anomaly
-// Default to localhost for the common case (backend running on the same machine).
-// We intentionally do NOT hardcode a specific LAN IP here because it changes per network/device.
-const DEFAULT_ANOMALY_API_BASE_URL = "http://192.168.2.6:9092";
+// Default backend URL - can be overridden with VITE_ANOMALY_API_BASE_URL environment variable.
+// Falls back to same-origin so it works behind a reverse proxy without extra config.
+const DEFAULT_ANOMALY_API_BASE_URL =
+  defaultBackendBaseUrl();
 const SURVEY_PLAN_FAST_PATH = "/api/upsert-survey/survey-plan/fast";
 
 /**
@@ -59,7 +66,7 @@ function toggleAnomalyPrefix(baseUrl: string) {
   const trimmed = baseUrl.replace(/\/+$/, "");
   const anomalySuffix = "/anomaly";
   if (trimmed.toLowerCase().endsWith(anomalySuffix)) {
-    return trimmed.slice(0, -anomalySuffix.length) || "http://192.168.2.6:9092";
+    return trimmed.slice(0, -anomalySuffix.length) || DEFAULT_ANOMALY_API_BASE_URL;
   }
   return `${trimmed}${anomalySuffix}`;
 }
@@ -80,6 +87,7 @@ function extractPlanCandidate(raw: unknown): unknown {
   if (!raw || typeof raw !== "object") return raw;
 
   const r = raw as any;
+  const userLang = getUserLanguagePreference(r.plan?.language ?? r.language ?? "en");
   
   // Direct match - already has sections at root
   if (r.sections && Array.isArray(r.sections)) {
@@ -92,6 +100,8 @@ function extractPlanCandidate(raw: unknown): unknown {
     // Import the conversion function from plannerBackend
     // We'll need to convert survey.pages to rendered_pages format, then to sections
     const survey = r.survey;
+    // Determine user language preference from survey metadata or default to "en"
+    const userLang = getUserLanguagePreference(survey.language || r.language || "en");
     // Convert survey.pages to sections format
     return {
       sections: survey.pages.map((page: any, idx: number) => {
@@ -175,75 +185,88 @@ function extractPlanCandidate(raw: unknown): unknown {
           };
         });
         
+        // Extract title from bilingual object using getText helper
+        const pageTitle = page.name || page.title;
         return {
-          title: typeof page.name === 'object' ? (page.name.en || page.name.ar || Object.values(page.name)[0]) : (page.name || page.title || `Page ${idx + 1}`),
+          title: getText(pageTitle, userLang) || `Page ${idx + 1}`,
           questions: questions,
         };
       }),
-      suggestedName: typeof survey.title === 'object' ? (survey.title.en || survey.title.ar || Object.values(survey.title)[0]) : (survey.title || ''),
+      suggestedName: getText(survey.title, userLang) || '',
     };
   }
   
   // Handle rendered_pages format from planner API (convert to sections)
   if (r.rendered_pages && Array.isArray(r.rendered_pages)) {
+    const userLang = getUserLanguagePreference(r.language || "en");
     return {
-      sections: r.rendered_pages.map((page: any) => ({
-        title: page.name || `Page ${page.page_number || ''}`,
-        questions: (page.questions || []).map((q: any) => ({
-          text: q.question_text || q.text || '',
-          type: q.question_type || q.type || 'text',
-          options: q.options && Array.isArray(q.options) && q.options.length > 0 ? q.options : undefined,
-          required: q.required,
-          spec_id: q.spec_id,
-          scale: (q.scale !== null && q.scale !== undefined) ? q.scale : undefined, // Convert null to undefined
-          validation: (q.validation !== null && q.validation !== undefined) ? q.validation : undefined,
-          skip_logic: (q.skip_logic !== null && q.skip_logic !== undefined) ? q.skip_logic : undefined, // Convert null to undefined
-        })),
-      })),
-      suggestedName: r.suggestedName || r.name,
+      sections: r.rendered_pages.map((page: any, idx: number) => {
+        const pageTitle = page.name || page.title;
+        return {
+          title: getText(pageTitle, userLang) || `Page ${page.page_number || idx + 1}`,
+          questions: (page.questions || []).map((q: any) => ({
+            text: q.question_text || q.text || '',
+            type: q.question_type || q.type || 'text',
+            options: q.options && Array.isArray(q.options) && q.options.length > 0 ? q.options : undefined,
+            required: q.required,
+            spec_id: q.spec_id,
+            scale: (q.scale !== null && q.scale !== undefined) ? q.scale : undefined, // Convert null to undefined
+            validation: (q.validation !== null && q.validation !== undefined) ? q.validation : undefined,
+            skip_logic: (q.skip_logic !== null && q.skip_logic !== undefined) ? q.skip_logic : undefined, // Convert null to undefined
+          })),
+        };
+      }),
+      suggestedName: getText(r.suggestedName || r.name, userLang) || '',
     };
   }
   
   // Handle generated_questions format from planner API (convert to sections)
   // Backend returns: { generated_questions: { rendered_pages: [...] } }
   if (r.generated_questions && typeof r.generated_questions === 'object') {
+    const userLang = getUserLanguagePreference(r.language || r.plan?.language || "en");
     // Check if generated_questions has rendered_pages array (new format)
     if (r.generated_questions.rendered_pages && Array.isArray(r.generated_questions.rendered_pages)) {
       return {
-        sections: r.generated_questions.rendered_pages.map((page: any, idx: number) => ({
-          title: page.name || page.title || `Section ${idx + 1}`,
-          questions: (Array.isArray(page.questions) ? page.questions : []).map((q: any) => ({
-            text: q.question_text || q.text || q.intent || '',
-            type: q.question_type || q.type || 'text',
-            options: (q.options && Array.isArray(q.options) && q.options.length > 0) ? q.options : undefined,
-            required: q.required !== undefined ? q.required : undefined,
-            spec_id: q.spec_id,
-            scale: (q.scale !== null && q.scale !== undefined) ? q.scale : undefined,
-            validation: (q.validation !== null && q.validation !== undefined) ? q.validation : undefined,
-            skip_logic: (q.skip_logic !== null && q.skip_logic !== undefined) ? q.skip_logic : undefined,
-          })),
-        })),
-        suggestedName: r.suggestedName || r.name || r.plan?.title,
+        sections: r.generated_questions.rendered_pages.map((page: any, idx: number) => {
+          const pageTitle = page.name || page.title;
+          return {
+            title: getText(pageTitle, userLang) || `Section ${idx + 1}`,
+            questions: (Array.isArray(page.questions) ? page.questions : []).map((q: any) => ({
+              text: q.question_text || q.text || q.intent || '',
+              type: q.question_type || q.type || 'text',
+              options: (q.options && Array.isArray(q.options) && q.options.length > 0) ? q.options : undefined,
+              required: q.required !== undefined ? q.required : undefined,
+              spec_id: q.spec_id,
+              scale: (q.scale !== null && q.scale !== undefined) ? q.scale : undefined,
+              validation: (q.validation !== null && q.validation !== undefined) ? q.validation : undefined,
+              skip_logic: (q.skip_logic !== null && q.skip_logic !== undefined) ? q.skip_logic : undefined,
+            })),
+          };
+        }),
+        suggestedName: getText(r.suggestedName || r.name || r.plan?.title, userLang) || '',
       };
     }
     // Fallback: try treating generated_questions as a record (old format)
     const pages = Object.values(r.generated_questions) as any[];
     if (Array.isArray(pages) && pages.length > 0 && pages[0]?.questions) {
       return {
-        sections: pages.map((page: any, idx: number) => ({
-          title: page.name || page.title || `Section ${idx + 1}`,
-          questions: (Array.isArray(page.questions) ? page.questions : []).map((q: any) => ({
-            text: q.question_text || q.text || q.intent || '',
-            type: q.question_type || q.type || 'text',
-            options: (q.options && Array.isArray(q.options) && q.options.length > 0) ? q.options : undefined,
-            required: q.required !== undefined ? q.required : undefined,
-            spec_id: q.spec_id,
-            scale: (q.scale !== null && q.scale !== undefined) ? q.scale : undefined,
-            validation: (q.validation !== null && q.validation !== undefined) ? q.validation : undefined,
-            skip_logic: (q.skip_logic !== null && q.skip_logic !== undefined) ? q.skip_logic : undefined,
-          })),
-        })),
-        suggestedName: r.suggestedName || r.name,
+        sections: pages.map((page: any, idx: number) => {
+          const pageTitle = page.name || page.title;
+          return {
+            title: getText(pageTitle, userLang) || `Section ${idx + 1}`,
+            questions: (Array.isArray(page.questions) ? page.questions : []).map((q: any) => ({
+              text: q.question_text || q.text || q.intent || '',
+              type: q.question_type || q.type || 'text',
+              options: (q.options && Array.isArray(q.options) && q.options.length > 0) ? q.options : undefined,
+              required: q.required !== undefined ? q.required : undefined,
+              spec_id: q.spec_id,
+              scale: (q.scale !== null && q.scale !== undefined) ? q.scale : undefined,
+              validation: (q.validation !== null && q.validation !== undefined) ? q.validation : undefined,
+              skip_logic: (q.skip_logic !== null && q.skip_logic !== undefined) ? q.skip_logic : undefined,
+            })),
+          };
+        }),
+        suggestedName: getText(r.suggestedName || r.name, userLang) || '',
       };
     }
   }
@@ -265,7 +288,7 @@ function extractPlanCandidate(raw: unknown): unknown {
           // For section_brief format, create placeholder questions based on question_count
           const questionCount = page.section_brief.question_count || 0;
           return {
-            title: getText(page.name || page.title, userLang) || `Section ${idx + 1}`,
+            title: getText(page.title ?? page.name, userLang) || `Section ${idx + 1}`,
             questions: Array.from({ length: questionCount }, (_, qIdx: number) => ({
               text: `Question ${qIdx + 1} (to be generated from section brief)`,
               type: 'text', // Default type, will be determined during generation
@@ -276,7 +299,7 @@ function extractPlanCandidate(raw: unknown): unknown {
         } else if (page.question_specs && Array.isArray(page.question_specs) && page.question_specs.length > 0) {
           // Legacy format: use question_specs
           return {
-            title: getText(page.name || page.title, userLang) || `Section ${idx + 1}`,
+            title: getText(page.title ?? page.name, userLang) || `Section ${idx + 1}`,
             questions: page.question_specs.map((spec: any) => ({
               text: spec.intent || spec.question_text || spec.text || '',
               type: spec.question_type || spec.type || 'text',
@@ -291,7 +314,7 @@ function extractPlanCandidate(raw: unknown): unknown {
         } else {
           // No section_brief or question_specs - create empty section
           return {
-            title: getText(page.name || page.title, userLang) || `Section ${idx + 1}`,
+            title: getText(page.title ?? page.name, userLang) || `Section ${idx + 1}`,
             questions: [],
           };
         }
@@ -327,12 +350,13 @@ function extractPlanCandidate(raw: unknown): unknown {
   // If we have questions but no sections, try to construct sections
   // (some backends might return questions directly)
   if (r.questions && Array.isArray(r.questions) && !r.sections) {
+    const userLang = getUserLanguagePreference(r.language || "en");
     return {
       sections: [{
-        title: r.title || "Survey Questions",
+        title: getText(r.title, userLang) || "Survey Questions",
         questions: r.questions
       }],
-      suggestedName: r.suggestedName || r.name
+      suggestedName: getText(r.suggestedName || r.name, userLang) || ''
     };
   }
   
@@ -365,13 +389,39 @@ export async function postSurveyPlanFast(
       joinUrl(altBaseUrl, `${SURVEY_PLAN_FAST_PATH}/`),
     ]),
   );
+  const generationRequestId = data.generation_request_id;
+  const requestBody = plannerPayload(data);
+  if (generationRequestId) {
+    const capabilityFetch: typeof globalThis.fetch = (input, init = {}) => {
+      const headers = Object.fromEntries(new Headers(init.headers).entries());
+      return globalThis.fetch(input, {
+        ...init,
+        headers: plannerRequestHeaders(headers),
+      });
+    };
+    await requireGenerationCapability(
+      capabilityFetch,
+      Array.from(new Set([
+        joinUrl(baseUrl, "/api/upsert-survey/generation-capabilities"),
+        joinUrl(altBaseUrl, "/api/upsert-survey/generation-capabilities"),
+      ])),
+    );
+  }
 
   const doPost = async (url: string) => {
-    const res = await fetch(url, {
+    const identity = plannerIdentity();
+    const requestUrl = new URL(url);
+    requestUrl.searchParams.set("srv_id", String(identity.srv_id));
+    requestUrl.searchParams.set("user_id", String(identity.user_id));
+    const init: RequestInit = {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(data),
-    });
+      headers: plannerRequestHeaders({ "Content-Type": "application/json" }),
+      credentials: "include",
+      body: JSON.stringify({ ...identity, ...requestBody }),
+    };
+    const res = generationRequestId
+      ? await fetchGeneration(fetch, requestUrl, init, generationRequestId)
+      : await fetch(requestUrl, init);
     const text = await res.text(); // backend might return non-JSON on error
     return { res, text };
   };
@@ -394,7 +444,7 @@ export async function postSurveyPlanFast(
       handlePromptValidationError(res.status, text);
       
       // Handle other types of errors normally
-      throw new Error(`Anomaly backend error (${res.status}). ${text || res.statusText}`);
+      throw new Error(generationFailureMessage("Survey generation", res.status, text));
     }
 
     try {
@@ -415,6 +465,8 @@ export async function postSurveyPlanFast(
       )}`,
     );
   }
+
+  throwIfMemoryDecisionRequired(finalJson);
 
   // Extract thread_id from the response (for fast mode)
   // The Anomaly backend returns: { timestamp, survey: { id: "thread_...", meta: { thread_id: "..." }, pages: [...] } }

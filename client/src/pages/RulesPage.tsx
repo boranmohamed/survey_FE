@@ -1,15 +1,24 @@
 import { useState, useEffect } from "react";
 import { useRoute, useLocation } from "wouter";
 import { Type, Loader2, CheckCircle2, AlertCircle, Eye, EyeOff, Lock, Unlock, AlertTriangle } from "lucide-react";
+import { withBasePath } from "@/lib/basePath";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { HistorySidebar } from "@/components/HistorySidebar";
-import { useGenerateSurveyRules, useGenerateQuestions, useUpdateSurvey, PromptValidationError } from "@/hooks/use-surveys";
+import { useGenerateSurveyRules, useSurveyWithQuestions, useUpdateSurvey, PromptValidationError } from "@/hooks/use-surveys";
+import { GenerationProgress } from "@/components/GenerationProgress";
 import { RulesGenerationValidationError } from "@/lib/rulesGenerationError";
 import { useToast } from "@/hooks/use-toast";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Alert, AlertTitle, AlertDescription } from "@/components/ui/alert";
+import { SurveyRulesDisplay } from "@/components/SurveyRulesDisplay";
 import { cn } from "@/lib/utils";
+import { getText } from "@/lib/bilingual";
+import { VoiceInputButton } from "@/components/VoiceInputButton";
+import {
+  applyDocumentLocale,
+  resolveInitialDocumentLocale,
+} from "@/lib/documentLocale";
 
 /**
  * RulesPage - Page for generating survey rules
@@ -20,11 +29,16 @@ import { cn } from "@/lib/utils";
  * to generate validation and conditional rules based on user input.
  */
 export default function RulesPage() {
-  const [, params] = useRoute("/rules/:id");
+  const [, params] = useRoute("/survey_builder/rules/:id");
   const [, setLocation] = useLocation();
   const surveyId = params?.id ? Number(params.id) : null;
   const { toast } = useToast();
   const [isSidebarOpen, setIsSidebarOpen] = useState(false);
+
+  // Preserve document lang/dir on rules route (no survey-language field here).
+  useEffect(() => {
+    applyDocumentLocale(resolveInitialDocumentLocale(), { persist: false });
+  }, []);
   
   // State for rule requirements input
   const [ruleRequirements, setRuleRequirements] = useState<string>("");
@@ -34,6 +48,12 @@ export default function RulesPage() {
   // State for thread_id (required for API call)
   const [threadId, setThreadId] = useState<string | null>(null);
   
+  // Rules validation from last update (broken rules after type/order change) — for marking Broken/Invalid in UI
+  const [rulesValidationState, setRulesValidationState] = useState<{
+    broken_rule_ids: string[];
+    broken_reasons: Record<string, string[]>;
+  } | null>(null);
+
   // State for generated rules
   const [generatedRules, setGeneratedRules] = useState<{
     thread_id: string;
@@ -52,7 +72,7 @@ export default function RulesPage() {
             data_type?: string;
           };
           operator: string;
-          right_side: {
+          right_side?: {
             type: string;
             value: any;
             data_type?: string;
@@ -90,8 +110,34 @@ export default function RulesPage() {
   
   // Hooks for generating rules and questions
   const generateRules = useGenerateSurveyRules();
-  const generateQuestions = useGenerateQuestions();
+  const { data: surveyWithQuestions } = useSurveyWithQuestions(threadId);
   const updateSurvey = useUpdateSurvey();
+  const languageHintForVoice = "en";
+
+  // State for question generation progress
+  const [isGeneratingQuestions, setIsGeneratingQuestions] = useState(false);
+
+  // Read rules_validation (broken rules from last update) for this survey so we can mark them in the UI
+  useEffect(() => {
+    if (!surveyId) {
+      setRulesValidationState(null);
+      return;
+    }
+    try {
+      const raw = localStorage.getItem(`survey_${surveyId}_rules_validation`);
+      if (!raw) {
+        setRulesValidationState(null);
+        return;
+      }
+      const parsed = JSON.parse(raw) as { broken_rule_ids?: string[]; broken_reasons?: Record<string, string[]> };
+      setRulesValidationState({
+        broken_rule_ids: Array.isArray(parsed.broken_rule_ids) ? parsed.broken_rule_ids : [],
+        broken_reasons: parsed.broken_reasons && typeof parsed.broken_reasons === "object" ? parsed.broken_reasons : {},
+      });
+    } catch {
+      setRulesValidationState(null);
+    }
+  }, [surveyId]);
 
   /**
    * Get thread_id from localStorage on mount and when surveyId changes
@@ -162,8 +208,14 @@ export default function RulesPage() {
         // expected_rules_count: 8,
       });
       
-      // Store the generated rules to display them
+      // Store the generated rules to display them; clear stale rules_validation from previous updates
       setGeneratedRules(response);
+      if (surveyId) {
+        try {
+          localStorage.removeItem(`survey_${surveyId}_rules_validation`);
+        } catch (_) {}
+      }
+      setRulesValidationState(null);
     } catch (error) {
       // Check if this is a prompt validation error with a suggested prompt
       if (error instanceof PromptValidationError && error.suggestedPrompt) {
@@ -184,10 +236,123 @@ export default function RulesPage() {
   };
 
   /**
-   * Handle generate survey button click
-   * Generates questions, combines with rules, saves the complete survey, and navigates to builder
+   * Handle question generation completion
+   * Called when GenerationProgress completes successfully
    */
-  const handleGenerateSurvey = async () => {
+  const handleQuestionsComplete = async (questionsResponse: any) => {
+    // Validate required data
+    if (!threadId) {
+      toast({
+        title: "Thread ID not found",
+        description: "This survey was generated using fast mode (without planner API). Survey generation requires a survey generated with the planner API (toggle ON in config page). Please regenerate the survey with the planner API enabled.",
+        variant: "destructive",
+      });
+      setIsGeneratingQuestions(false);
+      return;
+    }
+
+    if (!surveyId) {
+      toast({
+        title: "Survey ID not found",
+        description: "Cannot generate survey without a survey ID. Please try again.",
+        variant: "destructive",
+      });
+      setIsGeneratingQuestions(false);
+      return;
+    }
+
+    if (!generatedRules || !generatedRules.rules?.survey_rules || generatedRules.rules.survey_rules.length === 0) {
+      toast({
+        title: "Rules not found",
+        description: "Please generate rules before generating the survey.",
+        variant: "destructive",
+      });
+      setIsGeneratingQuestions(false);
+      return;
+    }
+
+    try {
+      // Extract rendered_pages from the result
+      // The result may be in event.detail or directly as rendered_pages
+      const renderedPages = questionsResponse?.rendered_pages || questionsResponse?.detail?.rendered_pages;
+      
+      if (!renderedPages || renderedPages.length === 0) {
+        throw new Error("No questions were generated. Please try again.");
+      }
+
+      // Transform rendered_pages to survey structure format
+      // Follow the pattern from ConfigPage.tsx handleBlueprintApprove()
+      const transformedPlan = {
+        sections: renderedPages.map((page: any, idx: number) => ({
+          title: page.name || `Section ${idx + 1}`,
+          questions: page.questions.map((question: any) => ({
+            text: question.question_text,
+            type: question.question_type,
+            options: question.options && question.options.length > 0 ? question.options : undefined,
+            required: question.required,
+            // Include additional metadata fields
+            spec_id: question.spec_id || undefined,
+            scale: question.scale || undefined,
+            validation: question.validation || undefined,
+            skip_logic: question.skip_logic || undefined,
+          })),
+        })),
+        // Add rules to the structure
+        rules: generatedRules.rules.survey_rules,
+        rules_metadata: {
+          thread_id: generatedRules.thread_id,
+          critique_summary: generatedRules.critique_summary,
+        },
+      };
+
+      // Save the complete survey structure (questions + rules)
+      try {
+        await updateSurvey.mutateAsync({ 
+          id: surveyId, 
+          structure: transformedPlan 
+        });
+      } catch (updateError) {
+        // Show warning but continue - similar to ConfigPage pattern
+        console.warn("Survey update failed, continuing in frontend-only mode:", updateError);
+        toast({
+          title: "Warning",
+          description: "Survey structure saved locally but may not have been saved to the database.",
+          variant: "default",
+        });
+      }
+
+      // Store structure in localStorage as fallback
+      try {
+        localStorage.setItem(`survey_${surveyId}_structure`, JSON.stringify(transformedPlan));
+        // Store thread_id for later use in BuilderPage
+        if (threadId) {
+          localStorage.setItem(`survey_${surveyId}_thread_id`, threadId);
+        }
+      } catch (e) {
+        console.warn("Failed to save to localStorage:", e);
+      }
+
+      // Navigate to builder page
+      console.log("✅ Survey generated successfully, navigating to builder...");
+      setIsGeneratingQuestions(false);
+      setLocation(`/survey_builder/builder/${surveyId}`);
+    } catch (error) {
+      // Error handling
+      console.error("❌ Error processing generated questions:", error);
+      setIsGeneratingQuestions(false);
+      toast({
+        title: "Error",
+        description: error instanceof Error ? error.message : "Failed to process generated questions.",
+        variant: "destructive",
+      });
+    }
+  };
+
+  /**
+   * Handle generate survey button click
+   * Starts the question generation process with progress tracking
+   */
+  const handleGenerateSurvey = () => {
     // Validate required data
     if (!threadId) {
       toast({
@@ -216,92 +381,25 @@ export default function RulesPage() {
       return;
     }
 
-    try {
-      // Step 1: Generate questions
-      console.log("🔵 Generating survey questions...");
-      const questionsResponse = await generateQuestions.mutateAsync(threadId);
-      
-      if (!questionsResponse.rendered_pages || questionsResponse.rendered_pages.length === 0) {
-        throw new Error("No questions were generated. Please try again.");
-      }
-
-      // Step 2: Transform rendered_pages to survey structure format
-      // Follow the pattern from ConfigPage.tsx handleBlueprintApprove()
-      const transformedPlan = {
-        sections: questionsResponse.rendered_pages.map((page, idx) => ({
-          title: page.name || `Section ${idx + 1}`,
-          questions: page.questions.map((question) => ({
-            text: question.question_text,
-            type: question.question_type,
-            options: question.options && question.options.length > 0 ? question.options : undefined,
-            required: question.required,
-            // Include additional metadata fields
-            spec_id: question.spec_id || undefined,
-            scale: question.scale || undefined,
-            validation: question.validation || undefined,
-            skip_logic: question.skip_logic || undefined,
-          })),
-        })),
-        // Add rules to the structure
-        rules: generatedRules.rules.survey_rules,
-        rules_metadata: {
-          thread_id: generatedRules.thread_id,
-          critique_summary: generatedRules.critique_summary,
-        },
-      };
-
-      // Step 3: Save the complete survey structure (questions + rules)
-      try {
-        await updateSurvey.mutateAsync({ 
-          id: surveyId, 
-          structure: transformedPlan 
-        });
-      } catch (updateError) {
-        // Show warning but continue - similar to ConfigPage pattern
-        console.warn("Survey update failed, continuing in frontend-only mode:", updateError);
-        toast({
-          title: "Warning",
-          description: "Survey structure saved locally but may not have been saved to the database.",
-          variant: "default",
-        });
-      }
-
-      // Step 4: Store structure in localStorage as fallback
-      try {
-        localStorage.setItem(`survey_${surveyId}_structure`, JSON.stringify(transformedPlan));
-        // Store thread_id for later use in BuilderPage
-        if (threadId) {
-          localStorage.setItem(`survey_${surveyId}_thread_id`, threadId);
-        }
-      } catch (e) {
-        console.warn("Failed to save to localStorage:", e);
-      }
-
-      // Step 5: Navigate to builder page
-      console.log("✅ Survey generated successfully, navigating to builder...");
-      setLocation(`/builder/${surveyId}`);
-    } catch (error) {
-      // Error handling - the hook's onError will show a toast, but we can add additional context
-      console.error("❌ Error generating survey:", error);
-      // Don't navigate on error - let user see the error and try again
-    }
+    // Use GenerationProgress component - it handles the async generation and calls handleQuestionsComplete on success
+    setIsGeneratingQuestions(true);
   };
 
   return (
-    <div className="min-h-screen bg-[#F5F7FA] flex font-sans">
+    <div className="page-shell">
       <div className={cn("flex-1 flex flex-col min-w-0 transition-all duration-300", isSidebarOpen ? "pr-80" : "pr-12")}>
         {/* Main Content */}
         <main className="flex-1 p-6 md:p-10 max-w-5xl mx-auto w-full">
           {/* Title */}
-          <h1 className="text-3xl font-display font-bold text-secondary text-center mb-8">
+          <h1 className="text-3xl font-display font-bold text-foreground text-center mb-8">
             Generated Survey Rules
           </h1>
 
           {/* Content Container */}
-          <div className="bg-white rounded-xl shadow-sm border border-border p-6 md:p-8">
+          <div className="surface-panel p-6 md:p-8">
             {/* Header with prompt */}
             <div className="flex items-start justify-between mb-6">
-              <label className="text-base font-medium text-secondary">
+              <label className="text-base font-medium text-foreground">
                 Let us know what rules you want to create:
               </label>
             </div>
@@ -320,6 +418,15 @@ export default function RulesPage() {
                 className="min-h-[300px] resize-none border-2 border-[#4FD1C7] focus-visible:border-[#38B2AC] focus-visible:ring-2 focus-visible:ring-[#4FD1C7]/20 pr-32 pb-16"
                 maxLength={maxCharacters}
               />
+              <div className="absolute bottom-3 right-28 z-10">
+                <VoiceInputButton
+                  languageHint={languageHintForVoice}
+                  disabled={!threadId}
+                  onTranscript={(t) =>
+                    setRuleRequirements((prev) => (prev?.trim() ? `${prev.trim()}\n${t}` : t))
+                  }
+                />
+              </div>
               
               {/* Character Counter - positioned at bottom left */}
               <div className="absolute bottom-3 left-3 flex items-center gap-1 text-xs text-muted-foreground">
@@ -334,7 +441,7 @@ export default function RulesPage() {
                 <Button
                   onClick={handleGenerateRules}
                   disabled={generateRules.isPending || !threadId}
-                  className="bg-[#4FD1C7] hover:bg-[#38B2AC] text-white border-0 shadow-sm disabled:opacity-50 disabled:cursor-not-allowed"
+                  className="bg-primary hover:brightness-105 text-primary-foreground border-0 shadow-sm disabled:opacity-50 disabled:cursor-not-allowed"
                 >
                   {generateRules.isPending ? (
                     <>
@@ -352,7 +459,7 @@ export default function RulesPage() {
           {/* Generated Rules Display Section */}
           {generatedRules && generatedRules.rules?.survey_rules && generatedRules.rules.survey_rules.length > 0 && (
             <div className="mt-8 space-y-4">
-              <h2 className="text-2xl font-semibold text-secondary mb-4">
+              <h2 className="text-2xl font-semibold text-foreground mb-4">
                 Generated Rules ({generatedRules.rules.survey_rules.length})
               </h2>
               
@@ -372,7 +479,7 @@ export default function RulesPage() {
                         <p className="mb-2 font-medium">Issues found:</p>
                         <ul className="list-disc list-inside space-y-1">
                           {generatedRules.warnings.slice(0, 5).map((warning, idx) => (
-                            <li key={idx} className="text-sm">{warning}</li>
+                            <li key={idx} className="text-sm">{getText(warning as any, "en")}</li>
                           ))}
                           {generatedRules.warnings.length > 5 && (
                             <li className="text-sm text-muted-foreground">
@@ -386,122 +493,16 @@ export default function RulesPage() {
                 </Alert>
               )}
               
-              <div className="space-y-4">
-                {generatedRules.rules.survey_rules.map((rule, index) => {
-                  // Map rule types to icons and colors
-                  const getRuleTypeInfo = (ruleType: string) => {
-                    switch (ruleType) {
-                      case "error_message":
-                        return { icon: AlertCircle, color: "text-red-600", bgColor: "bg-red-50", borderColor: "border-red-200" };
-                      case "warning_message":
-                        return { icon: AlertCircle, color: "text-yellow-600", bgColor: "bg-yellow-50", borderColor: "border-yellow-200" };
-                      case "hide_question":
-                      case "hide_answer":
-                        return { icon: EyeOff, color: "text-gray-600", bgColor: "bg-gray-50", borderColor: "border-gray-200" };
-                      case "show_question":
-                      case "show_answer":
-                        return { icon: Eye, color: "text-blue-600", bgColor: "bg-blue-50", borderColor: "border-blue-200" };
-                      case "disable_question":
-                        return { icon: Lock, color: "text-orange-600", bgColor: "bg-orange-50", borderColor: "border-orange-200" };
-                      case "enable_question":
-                        return { icon: Unlock, color: "text-green-600", bgColor: "bg-green-50", borderColor: "border-green-200" };
-                      default:
-                        return { icon: CheckCircle2, color: "text-primary", bgColor: "bg-primary/5", borderColor: "border-primary/20" };
-                    }
-                  };
-
-                  const typeInfo = getRuleTypeInfo(rule.meta_rule.rule_type);
-                  const Icon = typeInfo.icon;
-
-                  return (
-                    <Card key={index} className={`${typeInfo.bgColor} ${typeInfo.borderColor} border-2`}>
-                      <CardHeader>
-                        <CardTitle className="flex items-center gap-2 text-lg">
-                          <Icon className={`w-5 h-5 ${typeInfo.color}`} />
-                          <span className={typeInfo.color}>
-                            {rule.meta_rule.rule_id}: {rule.meta_rule.rule_type.replace(/_/g, " ").replace(/\b\w/g, l => l.toUpperCase())}
-                          </span>
-                        </CardTitle>
-                      </CardHeader>
-                      <CardContent className="space-y-4">
-                        {/* Description */}
-                        <div>
-                          <p className="text-sm font-medium text-secondary mb-1">Description:</p>
-                          <p className="text-sm text-muted-foreground">{rule.meta_rule.description_en}</p>
-                          {rule.meta_rule.description_ar && (
-                            <p className="text-sm text-muted-foreground mt-1" dir="rtl">{rule.meta_rule.description_ar}</p>
-                          )}
-                        </div>
-
-                        {/* Conditions */}
-                        {rule.conditions && rule.conditions.length > 0 && (
-                          <div>
-                            <p className="text-sm font-medium text-secondary mb-2">Conditions:</p>
-                            <div className="space-y-2">
-                              {rule.conditions.map((condition, condIdx) => (
-                                <div key={condIdx} className="bg-white/50 rounded-md p-3 border border-border/50">
-                                  <div className="text-sm">
-                                    <span className="font-medium">{condition.left_side.question_id}</span>
-                                    {" "}
-                                    <span className="text-muted-foreground">
-                                      {condition.operator.replace(/_/g, " ").replace(/\b\w/g, l => l.toUpperCase())}
-                                    </span>
-                                    {" "}
-                                    <span className="font-medium">
-                                      {typeof condition.right_side.value === "object" 
-                                        ? JSON.stringify(condition.right_side.value)
-                                        : String(condition.right_side.value)}
-                                    </span>
-                                  </div>
-                                </div>
-                              ))}
-                            </div>
-                          </div>
-                        )}
-
-                        {/* Actions */}
-                        {rule.actions && rule.actions.length > 0 && (
-                          <div>
-                            <p className="text-sm font-medium text-secondary mb-2">Actions:</p>
-                            <div className="space-y-2">
-                              {rule.actions.map((action, actionIdx) => (
-                                <div key={actionIdx} className="bg-white/50 rounded-md p-3 border border-border/50">
-                                  <div className="text-sm">
-                                    <span className="font-medium">{action.type.replace(/_/g, " ").replace(/\b\w/g, l => l.toUpperCase())}</span>
-                                    {" "}
-                                    <span className="text-muted-foreground">on</span>
-                                    {" "}
-                                    <span className="font-medium">{action.action_element}</span>
-                                    {action.message_en && (
-                                      <div className="mt-1 text-muted-foreground">
-                                        <span className="text-xs">EN: </span>{action.message_en}
-                                      </div>
-                                    )}
-                                    {action.message_ar && (
-                                      <div className="mt-1 text-muted-foreground" dir="rtl">
-                                        <span className="text-xs">AR: </span>{action.message_ar}
-                                      </div>
-                                    )}
-                                    {action.action_answer && (
-                                      <div className="mt-1 text-xs text-muted-foreground">
-                                        Answer: {action.action_answer}
-                                      </div>
-                                    )}
-                                  </div>
-                                </div>
-                              ))}
-                            </div>
-                          </div>
-                        )}
-                      </CardContent>
-                    </Card>
-                  );
-                })}
-              </div>
+              <SurveyRulesDisplay
+                survey={surveyWithQuestions?.survey}
+                surveyRules={generatedRules.rules.survey_rules}
+                brokenRuleIds={rulesValidationState?.broken_rule_ids}
+                brokenReasons={rulesValidationState?.broken_reasons}
+              />
 
               {/* Critique Summary (if available) */}
               {generatedRules.critique_summary && (
-                <Card className="mt-6 bg-blue-50 border-blue-200">
+                <Card className="mt-6 bg-brand-blue/10 border-brand-blue/25">
                   <CardHeader>
                     <CardTitle className="text-lg text-blue-900">Validation Summary</CardTitle>
                   </CardHeader>
@@ -561,23 +562,27 @@ export default function RulesPage() {
       {/* Right Sidebar - History */}
       <HistorySidebar isOpen={isSidebarOpen} onToggle={() => setIsSidebarOpen(!isSidebarOpen)} />
 
-      {/* Fixed Generate Survey Button - Bottom Right Corner */}
-      {/* Only show button when rules have been generated */}
+      {/* Fixed Generate Survey Button or Progress Component - Bottom Right Corner */}
+      {/* Only show when rules have been generated */}
       {generatedRules && generatedRules.rules?.survey_rules && generatedRules.rules.survey_rules.length > 0 && (
-        <Button
-          className="fixed bottom-6 right-6 bg-[#4FD1C7] hover:bg-[#38B2AC] text-white border-0 shadow-lg z-50 px-6 py-3 text-base font-medium disabled:opacity-50 disabled:cursor-not-allowed"
-          onClick={handleGenerateSurvey}
-          disabled={generateQuestions.isPending || !threadId || !surveyId}
-        >
-          {generateQuestions.isPending ? (
-            <>
-              <Loader2 className="w-4 h-4 mr-2 animate-spin" />
-              Generating...
-            </>
+        <>
+          {isGeneratingQuestions && threadId ? (
+            <div className="fixed bottom-6 right-6 w-96 z-50">
+              <GenerationProgress
+                thread_id={threadId}
+                onComplete={handleQuestionsComplete}
+              />
+            </div>
           ) : (
-            "Generate survey"
+            <Button
+              className="fixed bottom-6 right-6 bg-primary hover:brightness-105 text-primary-foreground border-0 shadow-lg z-50 px-6 py-3 text-base font-medium rounded-full disabled:opacity-50 disabled:cursor-not-allowed"
+              onClick={handleGenerateSurvey}
+              disabled={!threadId || !surveyId}
+            >
+              Generate survey
+            </Button>
           )}
-        </Button>
+        </>
       )}
     </div>
   );
