@@ -1,9 +1,11 @@
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
+import { useState, useCallback, useRef, useEffect } from "react";
 import {
   api,
-  buildUrl,
   type CreateSurveyPlanRequest,
   type SurveyPlanResponse,
+  type ApproveSurveyPlanOptions,
+  type GenerateQuestionsOptions,
 } from "@shared/routes";
 import {
   type CreateSurveyRequest,
@@ -15,18 +17,29 @@ import { postSurveyPlanFast } from "@/lib/anomalyBackend";
 import {
   createSurveyPlan,
   getSurveyPlan,
+  getSurveyVersions,
+  getSurveyWithQuestions,
+  revertSurveyVersion,
+  getSurveyHistory,
+  getSurveyRules,
   approveSurveyPlan,
   rejectSurveyPlan,
   updateSurveyPlan,
   generateSurveyRules,
   generateQuestions,
+  deleteRule,
   deleteQuestion,
   deletePage,
 } from "@/lib/plannerBackend";
 import { toPlannerLanguageCode } from "@/lib/language";
 import { PromptValidationError } from "@/lib/promptValidationError";
 import { RulesGenerationValidationError } from "@/lib/rulesGenerationError";
+import { UpdateCannotFinalizeError } from "@/lib/updateCannotFinalizeError";
+import { StagedReviewConflictError } from "@/lib/stagedReviewError";
 import { getText } from "@/lib/bilingual";
+import { MemoryDecisionRequiredError } from "@/lib/surveyMemory";
+
+import { listSurveyDrafts, getSurveyDraft, createSurveyDraft, updateSurveyDraft } from "@/lib/surveyDrafts";
 
 // Export PromptValidationError for use in UI components
 export { PromptValidationError } from "@/lib/promptValidationError";
@@ -39,91 +52,18 @@ export function useSurveys() {
   return useQuery({
     queryKey: [api.surveys.list.path],
     queryFn: async () => {
-      const res = await fetch(api.surveys.list.path);
-      if (!res.ok) throw new Error("Failed to fetch surveys");
-      return api.surveys.list.responses[200].parse(await res.json());
+      return listSurveyDrafts();
     },
   });
 }
 
+// Draft CRUD is browser-local; generated plans and edits use the Python backend.
 export function useSurvey(id: number | null) {
   return useQuery({
-    queryKey: [api.surveys.get.path, id],
-    enabled: !!id,
+    queryKey: [api.surveys.get.path, id], enabled: !!id,
     queryFn: async () => {
       if (!id) throw new Error("ID required");
-      try {
-        const url = buildUrl(api.surveys.get.path, { id });
-        const res = await fetch(url);
-        if (res.status === 404) {
-          // Check localStorage as fallback
-          try {
-            const stored = localStorage.getItem(`survey_${id}_structure`);
-            if (stored) {
-              const structure = JSON.parse(stored);
-              return {
-                id,
-                name: "Untitled Survey",
-                language: "English" as const,
-                collectionMode: "web" as const,
-                status: "draft" as const,
-                structure,
-                createdAt: new Date(),
-                updatedAt: new Date()
-              };
-            }
-          } catch (e) {
-            console.warn("Failed to read from localStorage:", e);
-          }
-          return null;
-        }
-        if (!res.ok) {
-          // API failed, try localStorage fallback
-          try {
-            const stored = localStorage.getItem(`survey_${id}_structure`);
-            if (stored) {
-              const structure = JSON.parse(stored);
-              return {
-                id,
-                name: "Untitled Survey",
-                language: "English" as const,
-                collectionMode: "web" as const,
-                status: "draft" as const,
-                structure,
-                createdAt: new Date(),
-                updatedAt: new Date()
-              };
-            }
-          } catch (e) {
-            console.warn("Failed to read from localStorage:", e);
-          }
-          throw new Error("Failed to fetch survey");
-        }
-        return api.surveys.get.responses[200].parse(await res.json());
-      } catch (error) {
-        // Network error - try localStorage fallback
-        if (error instanceof TypeError && error.message.includes('fetch')) {
-          try {
-            const stored = localStorage.getItem(`survey_${id}_structure`);
-            if (stored) {
-              const structure = JSON.parse(stored);
-              return {
-                id,
-                name: "Untitled Survey",
-                language: "English" as const,
-                collectionMode: "web" as const,
-                status: "draft" as const,
-                structure,
-                createdAt: new Date(),
-                updatedAt: new Date()
-              };
-            }
-          } catch (e) {
-            console.warn("Failed to read from localStorage:", e);
-          }
-        }
-        throw error;
-      }
+      return getSurveyDraft(id);
     },
   });
 }
@@ -131,148 +71,27 @@ export function useSurvey(id: number | null) {
 export function useCreateSurvey() {
   const queryClient = useQueryClient();
   const { toast } = useToast();
-  
   return useMutation({
     mutationFn: async (data: CreateSurveyRequest) => {
-      try {
-        const res = await fetch(api.surveys.create.path, {
-          method: api.surveys.create.method,
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(data),
-        });
-        
-        if (!res.ok) {
-          if (res.status === 400) {
-            const error = api.surveys.create.responses[400].parse(await res.json());
-            throw new Error(error.message);
-          }
-          // If server is not available, return a mock response instead of throwing
-          console.warn("Survey creation API failed, using mock response for frontend-only mode");
-          return {
-            id: Date.now(), // Use timestamp as temporary ID
-            name: data.name,
-            language: data.language,
-            collectionMode: data.collectionMode,
-            status: data.status || "draft",
-            structure: null,
-            createdAt: new Date(),
-            updatedAt: new Date()
-          };
-        }
-        return api.surveys.create.responses[201].parse(await res.json());
-      } catch (error) {
-        // Network error or any other error - return mock response instead of throwing
-        if (error instanceof TypeError && error.message.includes('fetch')) {
-          console.warn("Survey creation network error, using mock response for frontend-only mode");
-          return {
-            id: Date.now(), // Use timestamp as temporary ID
-            name: data.name,
-            language: data.language,
-            collectionMode: data.collectionMode,
-            status: data.status || "draft",
-            structure: null,
-            createdAt: new Date(),
-            updatedAt: new Date()
-          };
-        }
-        // For validation errors (400), still throw them as they're user input issues
-        if (error instanceof Error && !error.message.includes('fetch')) {
-          throw error;
-        }
-        // For other errors, return mock response
-        console.warn("Survey creation error, using mock response:", error);
-        return {
-          id: Date.now(),
-          name: data.name,
-          language: data.language,
-          collectionMode: data.collectionMode,
-          status: data.status || "draft",
-          structure: null,
-          createdAt: new Date(),
-          updatedAt: new Date()
-        };
-      }
+      return createSurveyDraft(data);
     },
-    onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: [api.surveys.list.path] });
-      // Only show success toast if API was actually available (we can't easily detect this, so we'll skip it in mock mode)
-      // toast({ title: "Survey Created", description: "Your draft has been saved." });
-    },
-    onError: (error) => {
-      // Only show error for validation errors (400), not for network/API unavailability
-      const errorMessage = error instanceof Error ? error.message : String(error);
-      if (!errorMessage.includes('fetch') && !errorMessage.includes('API_UNAVAILABLE')) {
-        toast({ title: "Error", description: errorMessage, variant: "destructive" });
-      }
-    }
+    onSuccess: () => { queryClient.invalidateQueries({ queryKey: [api.surveys.list.path] }); },
+    onError: (error) => { toast({ title: "Survey not saved", description: error.message, variant: "destructive" }); },
   });
 }
 
 export function useUpdateSurvey() {
   const queryClient = useQueryClient();
   const { toast } = useToast();
-
   return useMutation({
     mutationFn: async ({ id, ...updates }: { id: number } & UpdateSurveyRequest) => {
-      try {
-        const url = buildUrl(api.surveys.update.path, { id });
-        const res = await fetch(url, {
-          method: api.surveys.update.method,
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(updates),
-        });
-
-        if (!res.ok) {
-          // If server is not available, return a mock response instead of throwing
-          console.warn("Survey update API failed, using mock response for frontend-only mode");
-          return {
-            id,
-            name: updates.name || "Untitled Survey",
-            language: updates.language || "English",
-            collectionMode: updates.collectionMode || "web",
-            status: updates.status || "draft",
-            structure: updates.structure || null,
-            createdAt: new Date(),
-            updatedAt: new Date()
-          };
-        }
-        return api.surveys.update.responses[200].parse(await res.json());
-      } catch (error) {
-        // Network error or any other error - return mock response instead of throwing
-        if (error instanceof TypeError && error.message.includes('fetch')) {
-          console.warn("Survey update network error, using mock response for frontend-only mode");
-          return {
-            id,
-            name: updates.name || "Untitled Survey",
-            language: updates.language || "English",
-            collectionMode: updates.collectionMode || "web",
-            status: updates.status || "draft",
-            structure: updates.structure || null,
-            createdAt: new Date(),
-            updatedAt: new Date()
-          };
-        }
-        // For other errors (like parsing), still return mock to prevent crashes
-        console.warn("Survey update error, using mock response:", error);
-        return {
-          id,
-          name: updates.name || "Untitled Survey",
-          language: updates.language || "English",
-          collectionMode: updates.collectionMode || "web",
-          status: updates.status || "draft",
-          structure: updates.structure || null,
-          createdAt: new Date(),
-          updatedAt: new Date()
-        };
-      }
+      return updateSurveyDraft(id, updates);
     },
     onSuccess: (data) => {
       queryClient.invalidateQueries({ queryKey: [api.surveys.list.path] });
       queryClient.invalidateQueries({ queryKey: [api.surveys.get.path, data.id] });
-      // Only show success toast if API was actually available (we can't easily detect this, so we'll skip it in mock mode)
-      // toast({ title: "Survey Updated", description: "Changes saved successfully." });
     },
-    // No onError handler - we always return mock data on failure, so it's treated as success
+    onError: (error) => { toast({ title: "Changes not saved", description: error.message, variant: "destructive" }); },
   });
 }
 
@@ -280,144 +99,21 @@ export function useUpdateSurvey() {
 // AI GENERATION HOOKS
 // ============================================
 
-/**
- * Generate a mock survey structure as fallback when API is unavailable
- * This allows the app to work in demo/offline mode
- */
-function generateMockSurveyStructure(data: GenerateSurveyRequest) {
-  const { prompt, numQuestions, numPages, language } = data;
-  
-  // Extract key topics from prompt
-  const keywords = prompt
-    .toLowerCase()
-    .split(/\s+/)
-    .filter((w: string) => w.length > 4)
-    .slice(0, 3);
-  const surveyName = prompt.length > 50 ? prompt.substring(0, 50) + "..." : prompt;
-  
-  // Generate sections based on numPages
-  const questionsPerPage = Math.ceil(numQuestions / numPages);
-  const sections = [];
-  
-  for (let page = 0; page < numPages; page++) {
-    const sectionQuestions = [];
-    const questionsInSection = page === numPages - 1 
-      ? numQuestions - (page * questionsPerPage) 
-      : questionsPerPage;
-    
-    for (let q = 0; q < questionsInSection; q++) {
-      const questionNum = page * questionsPerPage + q + 1;
-      let question;
-      
-      // Mix question types
-      if (q % 3 === 0) {
-        // Rating question
-        question = {
-          text: language === "Arabic" 
-            ? `ما هو تقييمك لـ${keywords[0] || "هذا الموضوع"}؟`
-            : `How would you rate ${keywords[0] || "this aspect"}?`,
-          type: "rating" as const
-        };
-      } else if (q % 3 === 1) {
-        // Choice question
-        question = {
-          text: language === "Arabic"
-            ? `ما هو خيارك المفضل فيما يتعلق بـ${keywords[1] || "هذا الموضوع"}؟`
-            : `What is your preference regarding ${keywords[1] || "this topic"}?`,
-          type: "choice" as const,
-          options: language === "Arabic"
-            ? ["خيار 1", "خيار 2", "خيار 3", "خيار 4"]
-            : ["Option 1", "Option 2", "Option 3", "Option 4"]
-        };
-      } else {
-        // Text question
-        question = {
-          text: language === "Arabic"
-            ? `يرجى مشاركة أفكارك حول ${keywords[2] || "هذا الموضوع"}`
-            : `Please share your thoughts about ${keywords[2] || "this topic"}`,
-          type: "text" as const
-        };
-      }
-      
-      sectionQuestions.push(question);
-    }
-    
-    sections.push({
-      title: language === "Arabic" 
-        ? `القسم ${page + 1}: ${keywords[page % keywords.length] || "الموضوع"}`
-        : `Section ${page + 1}: ${keywords[page % keywords.length] || "Topic"}`,
-      questions: sectionQuestions
-    });
-  }
-  
-  return {
-    sections,
-    suggestedName: surveyName
-  };
-}
-
 export function useGenerateSurvey() {
   const { toast } = useToast();
-  
   return useMutation({
     mutationFn: async (data: GenerateSurveyRequest) => {
-      // Construct the full URL - use relative path which will work with same-origin requests
-      // If the frontend is served from the same server, this will resolve correctly
-      const url = api.ai.generate.path;
-      console.log("🔵 Calling built-in AI endpoint:", url, data);
-      
-      try {
-        const res = await fetch(url, {
-          method: api.ai.generate.method,
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify(data),
-          credentials: 'include', // Include cookies for same-origin requests
-        });
-        console.log("🔵 Response status:", res.status, res.statusText);
-        
-        if (!res.ok) {
-          // If API fails, use mock data as fallback
-          try {
-            const errorText = await res.text();
-            console.warn("AI Generation API failed, using mock data:", errorText);
-            // Show a warning toast but don't fail the mutation
-            toast({ 
-              title: "AI Generation unavailable", 
-              description: "Using fallback data. Check server logs for details.",
-              variant: "default"
-            });
-          } catch {
-            console.warn("AI Generation API failed (could not read error), using mock data");
-          }
-          // Return mock data - this is treated as success, not error
-          return generateMockSurveyStructure(data);
-        }
-        
-        try {
-          return api.ai.generate.responses[200].parse(await res.json());
-        } catch (parseError) {
-          // If parsing fails, use mock data
-          console.warn("AI Generation response parsing failed, using mock data:", parseError);
-          return generateMockSurveyStructure(data);
-        }
-      } catch (error) {
-        // Network error or any other error - use mock data
-        // This includes TypeError (network), SyntaxError (JSON parse), etc.
-        console.error("❌ AI Generation failed, using mock data:", error);
-        if (error instanceof TypeError && error.message.includes("fetch")) {
-          console.error("   This is a network error - the server may not be reachable");
-          // Show a more helpful error message
-          toast({ 
-            title: "Network error", 
-            description: "Could not reach the server. Using fallback data. Make sure the server is running on port 5000.",
-            variant: "default"
-          });
-        }
-        return generateMockSurveyStructure(data);
-      }
+      const res = await fetch(api.ai.generate.path, {
+        method: api.ai.generate.method,
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(data), credentials: "include",
+      });
+      if (!res.ok) throw new Error("AI generation failed. Please retry.");
+      return api.ai.generate.responses[200].parse(await res.json());
     },
-    // No onError handler - we always return mock data on failure, so it's treated as success
-    // This prevents error toasts from showing
+    onError: (error) => {
+      toast({ title: "Generation failed", description: error.message, variant: "destructive" });
+    },
   });
 }
 
@@ -436,6 +132,7 @@ export function useGenerateSurveyFast() {
   return useMutation({
     mutationFn: async (data: GenerateSurveyRequest) => postSurveyPlanFast(data),
     onError: (error) => {
+      if (error instanceof MemoryDecisionRequiredError) return;
       // Check if this is a prompt validation error
       if (error instanceof PromptValidationError) {
         // Show the user-friendly validation message
@@ -478,6 +175,7 @@ export function useCreateSurveyPlan() {
       try {
         return await createSurveyPlan(data);
       } catch (error) {
+        if (error instanceof MemoryDecisionRequiredError) throw error;
         // Preserve PromptValidationError so UI components can access suggested_prompt
         if (error instanceof PromptValidationError) {
           throw error;
@@ -496,6 +194,7 @@ export function useCreateSurveyPlan() {
       }
     },
     onError: (error) => {
+      if (error instanceof MemoryDecisionRequiredError) return;
       // Check if this is a prompt validation error
       if (error instanceof PromptValidationError) {
         // Show the user-friendly validation message
@@ -556,65 +255,219 @@ export function useGetSurveyPlan(thread_id: string | null) {
 }
 
 /**
- * Rephrase a prompt using the new rewrite API endpoint.
- * 
- * This hook calls the /api/upsert-survey/prompt/rewrite endpoint
- * which provides professional rewriting of survey prompts while
- * preserving all constraints, numbers, and intent.
+ * Fetch the version timeline for a survey.
+ * GET /api/upsert-survey/survey-plan/{thread_id}/versions
+ *
+ * @param thread_id - The thread identifier (null to disable query)
+ */
+export function useSurveyVersions(thread_id: string | null) {
+  return useQuery({
+    queryKey: ["/api/upsert-survey/survey-plan", thread_id, "versions"],
+    enabled: !!thread_id,
+    queryFn: async () => {
+      if (!thread_id) throw new Error("Thread ID required");
+      return await getSurveyVersions(thread_id);
+    },
+    retry: 1,
+  });
+}
+
+/**
+ * Revert survey to a previous version.
+ * POST /api/upsert-survey/survey-plan/{thread_id}/revert?version=N
+ * Creates a new version based on the specified version. Older versions remain in history.
+ *
+ * @returns Mutation that accepts { thread_id: string; version: number }
+ */
+export function useRevertSurveyVersion() {
+  const queryClient = useQueryClient();
+
+  return useMutation({
+    mutationFn: async ({ thread_id, version }: { thread_id: string; version: number }) => {
+      return await revertSurveyVersion(thread_id, version);
+    },
+    onSuccess: (_, variables) => {
+      // Invalidate versions timeline and survey so UI refreshes with new active version
+      queryClient.invalidateQueries({
+        queryKey: ["/api/upsert-survey/survey-plan", variables.thread_id, "versions"],
+      });
+      queryClient.invalidateQueries({
+        queryKey: ["/api/upsert-survey/survey-plan", variables.thread_id, "survey"],
+      });
+    },
+  });
+}
+
+/**
+ * Fetch survey action history (created, approved, updated, reverted).
+ * GET /api/upsert-survey/survey-plan/{thread_id}/survey-history
+ *
+ * @param thread_id - The thread identifier (null to disable query)
+ */
+export function useSurveyHistory(thread_id: string | null) {
+  return useQuery({
+    queryKey: ["/api/upsert-survey/survey-plan", thread_id, "survey-history"],
+    enabled: !!thread_id,
+    queryFn: async () => {
+      if (!thread_id) throw new Error("Thread ID required");
+      return await getSurveyHistory(thread_id);
+    },
+    retry: 1,
+  });
+}
+
+/**
+ * Fetch survey with plan and questions by thread_id.
+ * When version is undefined, returns latest active version.
+ * When version is provided, returns that historical version.
+ * GET /api/upsert-survey/survey-plan/{thread_id}/survey?version=N
+ *
+ * @param thread_id - The thread identifier (null to disable query)
+ * @param version - Optional version number for historical view
+ */
+export function useSurveyWithQuestions(thread_id: string | null, version?: number) {
+  return useQuery({
+    queryKey: ["/api/upsert-survey/survey-plan", thread_id, "survey", version],
+    enabled: !!thread_id,
+    queryFn: async () => {
+      if (!thread_id) throw new Error("Thread ID required");
+      return await getSurveyWithQuestions(thread_id, version);
+    },
+    retry: 1,
+  });
+}
+
+/**
+ * Get saved rules for a survey/thread.
+ * GET /api/agentic-survey/{thread_id}/rules
+ * Returns null when 404 (rules not found); use for display without loading full plan/questions.
+ *
+ * @param thread_id - Survey/thread ID (null to disable query)
+ */
+export function useGetSurveyRules(thread_id: string | null) {
+  return useQuery({
+    queryKey: ["/api/agentic-survey", thread_id, "rules"],
+    enabled: !!thread_id,
+    queryFn: async () => {
+      if (!thread_id) throw new Error("Thread ID required");
+      return await getSurveyRules(thread_id);
+    },
+    retry: false,
+  });
+}
+
+/**
+ * Delete a saved rule.
+ * Backend: DELETE /api/rules/{thread_id}/{rule_id}
+ */
+export function useDeleteRule() {
+  const queryClient = useQueryClient();
+  const { toast } = useToast();
+
+  return useMutation({
+    mutationFn: async ({ thread_id, rule_id }: { thread_id: string; rule_id: string }) => {
+      return await deleteRule(thread_id, rule_id);
+    },
+    onSuccess: (_, variables) => {
+      queryClient.invalidateQueries({
+        queryKey: ["/api/agentic-survey", variables.thread_id, "rules"],
+      });
+      toast({
+        title: "Rule deleted",
+        description: "The rule was removed successfully.",
+        variant: "default",
+      });
+    },
+    onError: (error) => {
+      const message = error instanceof Error ? error.message : String(error);
+      toast({
+        title: "Delete failed",
+        description: message || "Failed to delete rule. Please try again.",
+        variant: "destructive",
+      });
+    },
+  });
+}
+
+/**
+ * Base URL for the Smart Rephrase paraphrase API.
+ * Override with VITE_PARAPHRASE_API_URL in client/.env if needed.
+ */
+const PARAPHRASE_API_BASE =
+  (import.meta as any).env?.VITE_PARAPHRASE_API_URL ?? "http://192.168.2.30:8008";
+const PARAPHRASE_REWRITE_URL = `${PARAPHRASE_API_BASE}/api/paraphrase/rewrite`;
+
+/**
+ * Rephrase a prompt using the external paraphrase API.
+ *
+ * Calls POST /api/paraphrase/rewrite on the paraphrase service directly
+ * (no longer uses localhost:5000 proxy). Request format:
+ * { prompt, language, style: "paraphrase_semantic", debug: false }
  */
 export function useRephrasePrompt() {
   const { toast } = useToast();
-  
+
   return useMutation({
-    mutationFn: async (data: { prompt: string, language: string }) => {
-      // Important: the planner/rewrite backend contract expects strict values:
-      // "en" | "ar" | "both".
-      // The UI uses labels like "English" | "Arabic" | "Bilingual".
-      // We normalize here to always send the clean contract (Bilingual -> "both").
+    mutationFn: async (data: { prompt: string; language: string }) => {
+      // Normalize language: "English" -> "en", "Arabic" -> "ar", "Bilingual" -> "both"
       const languageCode = toPlannerLanguageCode(data.language);
-      
-      // Prepare request body matching the API specification
+
+      // Request body per paraphrase API spec
       const requestBody = {
         prompt: data.prompt,
         language: languageCode,
-        mode: "paraphrase" as const
+        style: "paraphrase_semantic" as const,
+        debug: false,
       };
-      
+
       try {
-        const res = await fetch("/api/upsert-survey/prompt/rewrite", {
+        const res = await fetch(PARAPHRASE_REWRITE_URL, {
           method: "POST",
-          headers: { 'Content-Type': 'application/json' },
+          headers: {
+            accept: "application/json",
+            "Content-Type": "application/json",
+          },
           body: JSON.stringify(requestBody),
-          credentials: 'include', // Include cookies for same-origin requests
         });
-        
+
         if (!res.ok) {
-          // Try to get error details from response
           let errorMessage = "Rephrasing failed";
           try {
             const errorData = await res.json();
-            errorMessage = errorData.status?.message || errorMessage;
+            errorMessage =
+              errorData.message ||
+              errorData.detail ||
+              errorData.status?.message ||
+              errorMessage;
           } catch {
-            // If response is not JSON, use status text
             errorMessage = res.statusText || errorMessage;
           }
           throw new Error(errorMessage);
         }
-        
+
         const responseData = await res.json();
-        
-        // Return data in a format compatible with the existing component
-        // The API returns: { original_prompt, rewritten_prompt, rewrite_notes, status, meta }
+
+        // Map paraphrase API response to our component format.
+        // API may return: rewritten, rewritten_prompt, original, rewrite_notes, etc.
+        const rewritten =
+          responseData.rewritten ??
+          responseData.rewritten_prompt ??
+          responseData.result ??
+          data.prompt;
+
         return {
-          original: responseData.original_prompt || data.prompt,
-          rephrased: responseData.rewritten_prompt || data.prompt,
-          rewritten_prompt: responseData.rewritten_prompt || data.prompt,
-          rewrite_notes: responseData.rewrite_notes || [],
+          original: responseData.original ?? responseData.original_prompt ?? data.prompt,
+          rephrased: rewritten,
+          rewritten_prompt: rewritten,
+          rewrite_notes: Array.isArray(responseData.rewrite_notes)
+            ? responseData.rewrite_notes
+            : responseData.rewrite_notes
+              ? [String(responseData.rewrite_notes)]
+              : [],
           status: responseData.status,
-          meta: responseData.meta
+          meta: responseData.meta,
         };
       } catch (error) {
-        // Log error for debugging
         console.error("Rephrase API error:", error);
         throw error;
       }
@@ -647,10 +500,38 @@ export function useApproveSurveyPlan(options?: { showSuccessToast?: boolean }) {
   const showToast = options?.showSuccessToast ?? false;
 
   return useMutation({
-    mutationFn: async (thread_id: string) => {
+    mutationFn: async ({
+      thread_id,
+      selected_memory_ids = [],
+      selected_model,
+      approve_stage,
+      confirm_bilingual,
+      module_id,
+      expected_content_fingerprint,
+      expected_version,
+      preparation_activity,
+    }: {
+      thread_id: string;
+    } & ApproveSurveyPlanOptions) => {
       try {
-        return await approveSurveyPlan(thread_id);
+        return await approveSurveyPlan(thread_id, {
+          selected_memory_ids,
+          selected_model,
+          approve_stage,
+          confirm_bilingual,
+          module_id,
+          expected_content_fingerprint,
+          expected_version,
+          preparation_activity,
+        });
       } catch (error) {
+        // Preserve structured errors so pages can refresh / route appropriately.
+        if (error instanceof UpdateCannotFinalizeError) {
+          throw error;
+        }
+        if (error instanceof StagedReviewConflictError) {
+          throw error;
+        }
         // Provide detailed error messages
         let message = "An unknown error occurred";
         if (error instanceof TypeError && error.message.includes("fetch")) {
@@ -663,9 +544,11 @@ export function useApproveSurveyPlan(options?: { showSuccessToast?: boolean }) {
         throw new Error(message);
       }
     },
-    onSuccess: (data) => {
+    onSuccess: (data, variables) => {
       // Only show toast if explicitly requested (for cases where navigation doesn't happen)
       if (showToast) {
+        const isStructure = variables.approve_stage === "structure";
+        const isModule = variables.approve_stage === "module";
         // Count questions from generated_questions.rendered_pages (new format)
         // or fallback to treating generated_questions as a record (old format)
         let totalQuestions = 0;
@@ -682,21 +565,33 @@ export function useApproveSurveyPlan(options?: { showSuccessToast?: boolean }) {
             }, 0);
           }
         }
-        
-        const statusMessage = data.status?.message 
+
+        const statusMessage = data.status?.message
           ? getText(data.status.message, "en")
-          : (totalQuestions > 0 
-            ? `Survey plan approved and ${totalQuestions} question${totalQuestions !== 1 ? 's' : ''} generated successfully`
-            : "Survey plan approved successfully");
-        
+          : isStructure
+            ? "Structure approved. Generate questions per section in the Builder."
+            : isModule
+              ? "Section approved."
+              : totalQuestions > 0
+                ? `Survey plan approved and ${totalQuestions} question${totalQuestions !== 1 ? "s" : ""} generated successfully`
+                : "Survey plan approved successfully";
+
         toast({
-          title: "Plan approved",
+          title: isStructure ? "Structure approved" : isModule ? "Section approved" : "Plan approved",
           description: statusMessage,
-          variant: "default"
+          variant: "default",
         });
       }
     },
     onError: (error) => {
+      if (error instanceof StagedReviewConflictError && error.isStaleModuleApproval) {
+        toast({
+          title: "Section changed",
+          description: "This section was updated. Refresh and review it again before approving.",
+          variant: "destructive",
+        });
+        return;
+      }
       const errorMessage = error instanceof Error ? error.message : "Failed to approve survey plan. Please try again.";
       toast({
         title: "Approval failed",
@@ -712,7 +607,8 @@ export function useApproveSurveyPlan(options?: { showSuccessToast?: boolean }) {
  * 
  * This hook calls POST /api/upsert-survey/survey-plan/{thread_id}/reject
  * which sets the approval status to "rejected" and optionally regenerates the plan
- * with feedback if attempt < 3. If attempt >= 3, returns MAX_PLAN_ATTEMPTS_REACHED error.
+ * with feedback. The first plan starts at attempt 0, and users can reject up to 3 times
+ * (attempts 0, 1, 2). If attempt >= 3, returns MAX_PLAN_ATTEMPTS_REACHED error.
  * 
  * @returns Mutation hook that rejects a plan and returns the rejected/regenerated plan
  */
@@ -720,9 +616,11 @@ export function useRejectSurveyPlan() {
   const { toast } = useToast();
 
   return useMutation({
-    mutationFn: async ({ thread_id, feedback }: { thread_id: string; feedback: string }) => {
+    mutationFn: async ({ thread_id, feedback, coverage_revision }: {
+      thread_id: string; feedback: string; coverage_revision?: import("@/lib/plannerBackend").CoverageRevisionRequest;
+    }) => {
       try {
-        return await rejectSurveyPlan(thread_id, feedback);
+        return await rejectSurveyPlan(thread_id, feedback, coverage_revision);
       } catch (error: any) {
         // Check for MAX_PLAN_ATTEMPTS_REACHED error
         if (error.errorCode === 'MAX_PLAN_ATTEMPTS_REACHED') {
@@ -770,6 +668,8 @@ export function useRejectSurveyPlan() {
  * 
  * This hook calls POST /api/upsert-survey/survey-plan/{thread_id}/update to update
  * a survey plan from natural language instructions and returns rendered questions.
+ * When a delete is blocked by rules, the API may return HTTP 409; plannerBackend normalizes
+ * that to { blocked, requires_confirmation, deletion_protection } so the UI can show confirmation.
  * 
  * @returns Mutation hook for updating survey plans
  */
@@ -777,10 +677,33 @@ export function useUpdateSurveyPlan() {
   const { toast } = useToast();
 
   return useMutation({
-    mutationFn: async ({ thread_id, update_instructions }: { thread_id: string; update_instructions: string }) => {
+    mutationFn: async ({
+      thread_id,
+      update_instructions,
+      confirm_deletion,
+      confirm_destructive,
+      version,
+      selected_memory_ids,
+    }: {
+      thread_id: string;
+      update_instructions: string;
+      confirm_deletion?: boolean;
+      confirm_destructive?: boolean;
+      version?: number;
+      selected_memory_ids?: string[];
+    }) => {
       try {
-        return await updateSurveyPlan(thread_id, update_instructions);
+        return await updateSurveyPlan(thread_id, update_instructions, {
+          confirm_deletion,
+          confirm_destructive,
+          version,
+          selected_memory_ids,
+        });
       } catch (error) {
+        // Preserve structured 422 error so the editor can guide the user to Rules UI.
+        if (error instanceof UpdateCannotFinalizeError) {
+          throw error;
+        }
         // Provide detailed error messages
         let message = "An unknown error occurred";
         if (error instanceof TypeError && error.message.includes("fetch")) {
@@ -793,7 +716,41 @@ export function useUpdateSurveyPlan() {
         throw new Error(message);
       }
     },
+    onSuccess: (data) => {
+      // Handle warning response: backend could not interpret instruction, no changes applied
+      if (data.warning && data.blocked === false && data.requires_confirmation === false) {
+        toast({
+          title: "No changes applied",
+          description: data.warning,
+          variant: "default"
+        });
+        return;
+      }
+
+      // Handle rules validation warnings: show if any rules are broken
+      if (data.rules_validation && !data.rules_validation.all_valid) {
+        const brokenCount = data.rules_validation.broken_rules?.length || 0;
+        if (brokenCount > 0) {
+          toast({
+            title: "Some rules are broken",
+            description: `${brokenCount} rule${brokenCount !== 1 ? 's' : ''} ${brokenCount !== 1 ? 'are' : 'is'} broken after this change. Check the rules page for details.`,
+            variant: "default"
+          });
+        }
+      }
+
+      // Handle order change message
+      if (data.order_changed && data.order_change_message) {
+        toast({
+          title: "Question order changed",
+          description: data.order_change_message,
+          variant: "default"
+        });
+      }
+    },
     onError: (error) => {
+      // UpdateCannotFinalizeError is handled in BuilderPage with Rules UI guidance
+      if (error instanceof UpdateCannotFinalizeError) return;
       const errorMessage = error instanceof Error ? error.message : "Failed to update survey plan. Please try again.";
       toast({
         title: "Update failed",
@@ -814,6 +771,7 @@ export function useUpdateSurveyPlan() {
  */
 export function useGenerateSurveyRules() {
   const { toast } = useToast();
+  const queryClient = useQueryClient();
 
   return useMutation({
     mutationFn: async ({ 
@@ -863,6 +821,7 @@ export function useGenerateSurveyRules() {
         description: `Generated ${rulesCount} rule${rulesCount !== 1 ? 's' : ''} for your survey.`,
         variant: "default"
       });
+      queryClient.invalidateQueries({ queryKey: ["/api/agentic-survey"] });
     },
     onError: (error) => {
       // Check if this is a prompt validation error
@@ -909,10 +868,29 @@ export function useGenerateQuestions() {
   const { toast } = useToast();
 
   return useMutation({
-    mutationFn: async (thread_id: string) => {
+    mutationFn: async (
+      args: string | ({ thread_id: string } & GenerateQuestionsOptions),
+    ) => {
+      const thread_id = typeof args === "string" ? args : args.thread_id;
+      const options: GenerateQuestionsOptions =
+        typeof args === "string"
+          ? {}
+          : {
+              selected_memory_ids: args.selected_memory_ids,
+              module_id: args.module_id,
+              generation_scope: args.generation_scope,
+              force_regenerate: args.force_regenerate,
+            };
       try {
-        return await generateQuestions(thread_id);
+        return await generateQuestions(thread_id, options);
       } catch (error) {
+        // Preserve structured errors so the UI can refresh / focus Rules UI.
+        if (error instanceof UpdateCannotFinalizeError) {
+          throw error;
+        }
+        if (error instanceof StagedReviewConflictError) {
+          throw error;
+        }
         // Provide detailed error messages
         let message = "An unknown error occurred";
         if (error instanceof TypeError && error.message.includes("fetch")) {
@@ -940,11 +918,69 @@ export function useGenerateQuestions() {
 }
 
 /**
+ * Generate survey questions (non-streaming).
+ * Uses POST /api/upsert-survey/survey-plan/{thread_id}/generate-questions only.
+ * We do NOT call generate-questions-stream; this hook keeps the same interface for GenerationProgress.
+ *
+ * @param thread_id - The thread identifier for the approved plan
+ * @returns Object with start, cancel, isStreaming, progress, currentMessage, stage, error, result
+ */
+export function useGenerateQuestionsStream(thread_id: string) {
+  const [isStreaming, setIsStreaming] = useState(false);
+  const [progress, setProgress] = useState(0);
+  const [currentMessage, setCurrentMessage] = useState("");
+  const [stage, setStage] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [result, setResult] = useState<any>(null);
+  const cancelledRef = useRef(false);
+
+  const start = useCallback(() => {
+    cancelledRef.current = false;
+    setIsStreaming(true);
+    setProgress(10);
+    setCurrentMessage("Generating questions...");
+    setStage("generation");
+    setError(null);
+    setResult(null);
+
+    generateQuestions(thread_id)
+      .then((finalResult) => {
+        if (cancelledRef.current) return;
+        setProgress(100);
+        setCurrentMessage("Generation complete!");
+        setStage("complete");
+        setIsStreaming(false);
+        setResult(finalResult);
+      })
+      .catch((err) => {
+        if (cancelledRef.current) return;
+        const errMessage = err instanceof Error ? err.message : String(err);
+        setError(errMessage);
+        setIsStreaming(false);
+        setCurrentMessage(`Error: ${errMessage}`);
+        setStage("error");
+      });
+  }, [thread_id]);
+
+  const cancel = useCallback(() => {
+    cancelledRef.current = true;
+    setIsStreaming(false);
+    setCurrentMessage("Cancelled");
+    setStage("cancelled");
+  }, []);
+
+  return { start, cancel, isStreaming, progress, currentMessage, stage, error, result };
+}
+
+/**
  * Delete a question from a survey plan using the planner API.
  *
  * This hook calls DELETE /api/upsert-survey/survey-plan/{thread_id}/question/{spec_id}
  * to delete a question from the survey plan. After deletion, remaining questions are
  * automatically renumbered.
+ *
+ * If the question is used in rules, the API returns 200 with blocked: true and requires_confirmation: true.
+ * In that case, resend the request with confirm_deletion: true to proceed.
  *
  * @returns Mutation hook for deleting questions
  */
@@ -955,13 +991,17 @@ export function useDeleteQuestion() {
     mutationFn: async ({
       thread_id,
       spec_id,
+      confirm_deletion,
+      version,
     }: {
       thread_id: string;
       spec_id: string;
+      confirm_deletion?: boolean;
+      version?: number;
     }) => {
       try {
         // Call planner backend to delete a specific question by spec_id.
-        return await deleteQuestion(thread_id, spec_id);
+        return await deleteQuestion(thread_id, spec_id, confirm_deletion, version);
       } catch (error) {
         // Provide detailed error messages.
         let message = "An unknown error occurred";
@@ -976,14 +1016,24 @@ export function useDeleteQuestion() {
         throw new Error(message);
       }
     },
+    // Caller (e.g. BuilderPage) is responsible for handling both success
+    // and deletion protection cases (blocked + requires_confirmation).
+    onSuccess: () => {},
     onError: (error) => {
       const errorMessage =
-        error instanceof Error
-          ? error.message
-          : "Failed to delete question. Please try again.";
+        error instanceof Error ? error.message : String(error);
+
+      // If backend returned a 409-style message (deletion protection),
+      // do not show a destructive toast. The BuilderPage will instead
+      // show a confirmation dialog explaining the impact.
+      if (typeof errorMessage === "string" && errorMessage.trim().startsWith("409:")) {
+        console.warn("Delete question blocked by rules (409). Suppressing error toast so UI can show confirmation dialog instead.");
+        return;
+      }
+
       toast({
         title: "Delete failed",
-        description: errorMessage,
+        description: errorMessage || "Failed to delete question. Please try again.",
         variant: "destructive",
       });
     },
@@ -993,8 +1043,8 @@ export function useDeleteQuestion() {
 /**
  * Delete a page from a survey plan using the planner API.
  *
- * This hook calls DELETE /api/upsert-survey/survey-plan/{thread_id}/page/{page_number} to delete
- * a page from the survey plan. After deletion, remaining pages are automatically renumbered.
+ * Uses page id (UUID) from the API response - NOT page number or index.
+ * Calls DELETE /api/upsert-survey/survey-plan/{thread_id}/page/{page_id}
  *
  * @returns Mutation hook for deleting pages
  */
@@ -1004,13 +1054,13 @@ export function useDeletePage() {
   return useMutation({
     mutationFn: async ({
       thread_id,
-      page_number,
+      page_id,
     }: {
       thread_id: string;
-      page_number: number;
+      page_id: string;
     }) => {
       try {
-        return await deletePage(thread_id, page_number);
+        return await deletePage(thread_id, page_id);
       } catch (error) {
         // Provide detailed error messages.
         let message = "An unknown error occurred";

@@ -4,7 +4,7 @@ import { randomUUID } from "crypto";
 import { storage } from "./storage";
 import { api } from "@shared/routes";
 import { z } from "zod";
-import { registerChatRoutes } from "./replit_integrations/chat"; // Using chat for rephrase/logic if needed
+import { registerPlannerProxy } from "./plannerProxy";
 import OpenAI from "openai";
 
 let openai: OpenAI | null = null;
@@ -14,15 +14,14 @@ function initializeOpenAI() {
   // This allows users to use either environment variable name
   const apiKey = process.env.AI_INTEGRATIONS_OPENAI_API_KEY || process.env.OPENAI_API_KEY;
   
-  // Debug: Log if API key is found (without exposing the full key)
+  // Never log credentials, including prefixes, because aggregated production
+  // logs are commonly visible beyond the secret's intended audience.
   if (apiKey) {
-    console.log("✅ OpenAI API key found:", apiKey.substring(0, 10) + "...");
+    console.log("✅ OpenAI API key detected");
   } else {
     console.warn(
       "⚠️  AI_INTEGRATIONS_OPENAI_API_KEY or OPENAI_API_KEY is not set. AI features will be unavailable.",
     );
-    // Debug: Show what environment variables are available
-    console.log("   Available env vars:", Object.keys(process.env).filter(k => k.includes("OPENAI") || k.includes("AI")).join(", ") || "none");
     return;
   }
 
@@ -47,9 +46,6 @@ export async function registerRoutes(
   // Initialize OpenAI now that dotenv has loaded environment variables
   initializeOpenAI();
   
-  // Register AI chat routes (optional but good for history/logging)
-  registerChatRoutes(app);
-
   // === Survey Endpoints ===
   
   app.get(api.surveys.list.path, async (req, res) => {
@@ -168,7 +164,7 @@ export async function registerRoutes(
       res.json(result);
 
     } catch (err) {
-      console.error("AI Generation Error:", err);
+      console.error("AI Generation Error");
       // Provide more detailed error information
       const errorMessage = err instanceof Error ? err.message : String(err);
       const statusCode = err instanceof Error && 'status' in err ? (err as any).status : 500;
@@ -206,7 +202,7 @@ export async function registerRoutes(
       });
 
     } catch (err) {
-      console.error("AI Rephrase Error:", err);
+      console.error("AI Rephrase Error");
       // Provide more detailed error information
       const errorMessage = err instanceof Error ? err.message : String(err);
       const statusCode = err instanceof Error && 'status' in err ? (err as any).status : 500;
@@ -244,8 +240,24 @@ export async function registerRoutes(
         });
       }
 
-      // Get external API URL from environment variable or use default
-      const paraphraseApiUrl = process.env.PARAPHRASE_API_URL || "http://192.168.2.30:8008/api/paraphrase/rewrite";
+      // Get external API URL from environment variable (required for deployment)
+      const paraphraseApiUrl = process.env.PARAPHRASE_API_URL;
+      if (!paraphraseApiUrl) {
+        return res.status(503).json({
+          original_prompt: req.body?.prompt || "",
+          rewritten_prompt: "",
+          rewrite_notes: [],
+          status: {
+            code: "error",
+            message: "PARAPHRASE_API_URL environment variable is not configured."
+          },
+          meta: {
+            run_id: meta?.run_id || randomUUID(),
+            timestamp: new Date().toISOString(),
+            trace_id: meta?.trace_id
+          }
+        });
+      }
 
       // Generate run_id and trace_id if not provided
       const runId = meta?.run_id || randomUUID();
@@ -330,7 +342,7 @@ export async function registerRoutes(
       res.json(responseData);
 
     } catch (err) {
-      console.error("❌ Prompt Rewrite Error:", err);
+      console.error("Prompt Rewrite Error");
       
       // Build error response matching the API specification
       const errorResponse = {
@@ -352,11 +364,14 @@ export async function registerRoutes(
     }
   });
 
+  // Proxy planner API to Python backend (avoids browser CORS in local dev)
+  registerPlannerProxy(app);
+
   // === Seed Data ===
   try {
     await seedDatabase();
-  } catch (error) {
-    console.warn("⚠️  Could not seed database (database may not be configured):", error instanceof Error ? error.message : error);
+  } catch {
+    console.warn("Could not seed database (database may not be configured)");
   }
 
   return httpServer;

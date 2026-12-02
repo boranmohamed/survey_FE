@@ -1,89 +1,164 @@
-@import url('https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=Poppins:wght@500;600;700&display=swap');
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@500;600;700&display=swap');
 
 @tailwind base;
 @tailwind components;
 @tailwind utilities;
 
 :root {
-  /* Teal #008080 - Primary */
-  --primary: 180 100% 25%;
+  /* Brand palette */
+  --brand-navy: 221 65% 11%;       /* #0A152F — headings, primary text */
+  --brand-teal: 176 81% 36%;       /* #12A89E — buttons, active */
+  --brand-blue: 207 52% 41%;       /* #326F9E — secondary data */
+  --brand-purple: 233 27% 45%;     /* #545B91 — sync / technical */
+  --brand-brown: 359 32% 25%;      /* #562C2D — warning / deleted */
+  --brand-mint: 164 45% 84%;       /* #C2EADF — soft bg / sidebar */
+  --brand-beige: 24 28% 75%;       /* #D3BBAE — neutral wash */
+  --brand-tan: 28 38% 43%;         /* #996E44 — warm accent */
+  --brand-wine: 321 65% 36%;       /* #99206D — risk / highlight */
+  --brand-olive: 79 28% 48%;       /* #85995A — success / complete */
+
+  --primary: var(--brand-teal);
   --primary-foreground: 0 0% 100%;
 
-  /* Dark Blue #003366 - Secondary */
-  --secondary: 210 100% 20%;
+  --secondary: var(--brand-blue);
   --secondary-foreground: 0 0% 100%;
 
-  /* Soft Gray #F5F7FA - Background */
-  --background: 216 27% 97%;
-  --foreground: 215 28% 17%;
+  --background: 40 33% 97%;
+  --foreground: var(--brand-navy);
 
-  /* White cards */
   --card: 0 0% 100%;
-  --card-foreground: 215 28% 17%;
+  --card-foreground: var(--brand-navy);
+  --card-border: 164 30% 88%;
+
   --popover: 0 0% 100%;
-  --popover-foreground: 215 28% 17%;
+  --popover-foreground: var(--brand-navy);
+  --popover-border: 164 30% 88%;
 
-  /* Borders & Muted */
-  --muted: 210 40% 96%;
-  --muted-foreground: 215 16% 47%;
-  --border: 214 32% 91%;
-  --input: 214 32% 91%;
-  
-  --accent: 180 50% 96%;
-  --accent-foreground: 180 100% 25%;
+  --muted: 164 42% 94%;
+  --muted-foreground: 207 30% 38%;
+  --border: 164 24% 86%;
+  --input: 164 24% 86%;
 
-  --destructive: 0 84% 60%;
-  --destructive-foreground: 0 0% 98%;
+  --accent: 164 45% 92%;
+  --accent-foreground: var(--brand-teal);
+  --accent-border: 164 35% 82%;
 
-  --ring: 180 100% 25%;
+  --destructive: var(--brand-wine);
+  --destructive-foreground: 0 0% 100%;
+  --destructive-border: 321 45% 78%;
+
+  --ring: var(--brand-teal);
   --radius: 0.75rem;
 
-  --font-sans: 'Inter', sans-serif;
-  --font-display: 'Poppins', sans-serif;
+  --primary-border: hsl(176 55% 32%);
+  --secondary-border: hsl(207 40% 34%);
+  --muted-border: hsl(164 24% 82%);
+  --accent-border: hsl(164 35% 82%);
+
+  --chart-1: var(--brand-teal);
+  --chart-2: var(--brand-blue);
+  --chart-3: var(--brand-purple);
+  --chart-4: var(--brand-tan);
+  --chart-5: var(--brand-olive);
+
+  --sidebar: 164 48% 96%;
+  --sidebar-foreground: var(--brand-navy);
+  --sidebar-border: 164 30% 88%;
+  --sidebar-ring: var(--brand-teal);
+  --sidebar-primary: var(--brand-teal);
+  --sidebar-primary-foreground: 0 0% 100%;
+  --sidebar-accent: 164 45% 92%;
+  --sidebar-accent-foreground: var(--brand-navy);
+
+  --button-outline: hsl(var(--border));
+
+  --font-sans: 'Inter', system-ui, sans-serif;
+  --font-display: 'Plus Jakarta Sans', 'Inter', system-ui, sans-serif;
 }
 
 @layer base {
+  * {
+    @apply border-border;
+  }
+
   body {
     @apply bg-background text-foreground antialiased font-sans;
   }
-  
+
   h1, h2, h3, h4, h5, h6 {
-    @apply font-display tracking-tight text-secondary;
+    @apply font-display tracking-tight text-foreground;
   }
 }
 
 @layer components {
+  .page-shell {
+    @apply min-h-screen bg-background text-foreground flex font-sans;
+  }
+
+  .app-header {
+    @apply bg-card/95 backdrop-blur-md border-b border-border sticky top-0 z-50 shadow-sm;
+  }
+
+  .surface-panel {
+    @apply bg-card rounded-2xl border border-border shadow-card;
+  }
+
   .glass-card {
-    @apply bg-white/80 backdrop-blur-md border border-white/20 shadow-xl;
+    @apply bg-card/90 backdrop-blur-md border border-border shadow-card;
   }
-  
+
   .step-active {
-    @apply bg-primary text-primary-foreground shadow-lg shadow-primary/20 scale-105;
+    @apply bg-primary text-primary-foreground shadow-md shadow-primary/25;
   }
-  
+
   .step-completed {
-    @apply bg-primary/10 text-primary border-primary border;
+    @apply bg-brand-olive/15 text-brand-olive border-brand-olive/40 border;
   }
-  
+
   .step-inactive {
     @apply bg-muted text-muted-foreground border-transparent;
   }
 
   .input-field {
-    @apply w-full px-4 py-3 rounded-xl border border-border bg-white text-foreground 
-           focus:outline-none focus:ring-2 focus:ring-primary/20 focus:border-primary 
-           transition-all duration-200 placeholder:text-muted-foreground/50;
+    @apply w-full px-4 py-3 rounded-xl border border-input bg-card text-foreground
+           focus:outline-none focus:ring-2 focus:ring-primary/25 focus:border-primary
+           transition-all duration-200 placeholder:text-muted-foreground/60;
   }
-  
+
   .btn-primary {
-    @apply px-6 py-2.5 rounded-lg bg-primary text-primary-foreground font-medium
-           shadow-lg shadow-primary/25 hover:bg-primary/90 hover:shadow-xl hover:-translate-y-0.5
-           active:translate-y-0 active:shadow-md transition-all duration-200;
+    @apply px-6 py-2.5 rounded-full bg-primary text-primary-foreground font-semibold
+           shadow-md shadow-primary/20 hover:brightness-105 hover:shadow-lg
+           active:scale-[0.98] transition-all duration-200;
   }
 
   .btn-secondary {
-    @apply px-6 py-2.5 rounded-lg bg-white text-foreground border border-border font-medium
-           shadow-sm hover:bg-gray-50 hover:border-gray-300 hover:text-primary
-           active:bg-gray-100 transition-all duration-200;
+    @apply px-6 py-2.5 rounded-full bg-card text-foreground border border-border font-semibold
+           shadow-sm hover:border-primary/40 hover:text-primary hover:shadow-md
+           active:scale-[0.98] transition-all duration-200;
+  }
+
+  .info-banner {
+    @apply p-4 rounded-xl border border-brand-blue/25 bg-brand-blue/10 text-foreground;
+  }
+
+  .hover-elevate {
+    @apply transition-all duration-200 hover:shadow-md hover:-translate-y-px;
+  }
+
+  .active-elevate-2 {
+    @apply active:scale-[0.98] active:shadow-sm;
+  }
+
+  /* Comfortable content width — modest side margin, not edge-to-edge */
+  .wizard-container {
+    @apply w-full max-w-7xl mx-auto px-5 sm:px-6 lg:px-8;
+  }
+
+  .content-container {
+    @apply w-full max-w-7xl mx-auto px-5 sm:px-6 lg:px-8;
+  }
+
+  .content-container-wide {
+    @apply w-full max-w-[90rem] mx-auto px-5 sm:px-6 lg:px-8;
   }
 }

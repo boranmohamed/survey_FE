@@ -33,6 +33,7 @@ type QuestionType =
   | "checkbox"
   | "checkbox_list"
   | "dropdown_list"
+  | "select" // API uses "select"; we normalize to dropdown_list for display
   | "star_rating"
   | "emoji_question"
   | "rank"
@@ -84,6 +85,8 @@ interface QuestionCardProps {
    * Validation rules for the question
    */
   validation?: any;
+  constraints?: Record<string, unknown>;
+  optionIds?: string[];
   /**
    * Skip logic conditions for the question
    */
@@ -151,17 +154,21 @@ export function QuestionCard({
   spec_id,
   required,
   validation,
+  constraints,
+  optionIds,
   skip_logic,
   scale,
   showMetadata = false,
   onDelete,
   isDeleting = false
 }: QuestionCardProps) {
-  // Map legacy types to new types for backward compatibility
+  // Map legacy/API types to supported display types for backward compatibility
+  // API returns "select" for dropdowns; QuestionCard expects "dropdown_list"
   const normalizedType: QuestionType = 
     type === "rating" ? "star_rating" :
     type === "text" ? "text_area" :
     type === "choice" ? "radio" :
+    type === "select" ? "dropdown_list" :
     type;
 
   // State management for different question types
@@ -171,11 +178,24 @@ export function QuestionCard({
   const [scaleValue, setScaleValue] = useState<number[]>([scale?.min || 1]);
   const [selectedCheckboxes, setSelectedCheckboxes] = useState<string[]>([]);
   const [selectedDropdown, setSelectedDropdown] = useState<string>("");
+  const [choiceSearch, setChoiceSearch] = useState("");
   const [emojiValue, setEmojiValue] = useState<number | undefined>();
   const [rankedItems, setRankedItems] = useState<string[]>([]);
   const [numberValue, setNumberValue] = useState<string>("");
   const [emailValue, setEmailValue] = useState<string>("");
   const [checkboxValue, setCheckboxValue] = useState<boolean>(false);
+  const [numberError, setNumberError] = useState<string | null>(null);
+  const [textError, setTextError] = useState<string | null>(null);
+  const [emailError, setEmailError] = useState<string | null>(null);
+
+  // Radix Select disallows empty-string item values ("" is reserved for clearing).
+  // API/user data can contain "" or whitespace options; filter them out to avoid runtime crashes.
+  const safeDropdownOptions = options.filter(
+    (option) => typeof option === "string" && option.trim() !== ""
+  );
+  const safeDropdownOptionsBilingual = optionsBilingual.filter(
+    (option) => option?.en?.trim?.() && option.en.trim() !== ""
+  );
 
   // Extract scale configuration
   const scaleMin = scale?.min ?? 1;
@@ -190,19 +210,58 @@ export function QuestionCard({
   const scaleLabelMinAr = scaleLabelMinBilingual.ar;
   const scaleLabelMaxAr = scaleLabelMaxBilingual.ar;
 
-  // Get max length from validation
+  // Get validation constraints from BE format (validations object)
   const maxLength = validation?.max_length;
+  const minLength = validation?.min_length;
+  // Regex pattern for email, phone, national_id, postal_code, url, etc.
+  const validationPattern = validation?.pattern;
+  // Number validation: BE uses minValue/maxValue or min/max
+  const numberMin = validation?.minValue ?? validation?.min;
+  const numberMax = validation?.maxValue ?? validation?.max;
+  // validationMessage can be string or bilingual object {en, ar}
+  const validationMessage =
+    typeof validation?.validationMessage === "string"
+      ? validation.validationMessage
+      : validation?.validationMessage?.en || validation?.validationMessage?.ar || "";
+
+  /** Validate text input: required, minLength, pattern (regex). Returns error message or null. */
+  const validateTextInput = (val: string): string | null => {
+    const trimmed = val.trim();
+    if (required && !trimmed) {
+      return validationMessage || "This field is required.";
+    }
+    if (!trimmed) return null; // empty and not required: no error
+    if (minLength != null && trimmed.length < minLength) {
+      return validationMessage || `Please enter at least ${minLength} characters.`;
+    }
+    if (validationPattern) {
+      try {
+        const re = new RegExp(validationPattern);
+        if (!re.test(trimmed)) {
+          return validationMessage || "Please enter a valid value.";
+        }
+      } catch {
+        // Invalid regex: skip pattern check
+      }
+    }
+    return null;
+  };
 
   // Check if there's any metadata to display and if metadata display is enabled
-  const hasMetadata = showMetadata && (spec_id || required !== undefined || validation || skip_logic || scale);
+  const components = constraints?.numeric_components as Array<{
+    id: string; label: { ar: string; en: string }; minimum: number; maximum: number; integer?: boolean;
+  }> | undefined;
+  const hasMetadata = showMetadata && (spec_id || required !== undefined || validation || skip_logic || scale || constraints);
 
   // Handle checkbox list selection
   const handleCheckboxToggle = (option: string) => {
-    setSelectedCheckboxes(prev => 
-      prev.includes(option)
-        ? prev.filter(item => item !== option)
-        : [...prev, option]
-    );
+    const exclusive = new Set((constraints?.exclusive_option_ids as string[] | undefined) || []);
+    const labels = isBilingual ? optionsBilingual.map(item => item.en) : options;
+    const exclusiveLabels = labels.filter((_, index) => exclusive.has(optionIds?.[index] ?? String(index + 1)));
+    setSelectedCheckboxes(previous => previous.includes(option)
+      ? previous.filter(item => item !== option)
+      : exclusiveLabels.includes(option) ? [option]
+        : [...previous.filter(item => !exclusiveLabels.includes(item)), option]);
   };
 
   // Handle rank question - simple implementation with buttons
@@ -231,7 +290,7 @@ export function QuestionCard({
   const isArabicOnly = isBilingual === false && questionNumber === null && question && /[\u0600-\u06FF]/.test(question);
   
   return (
-    <div className={`bg-white rounded-xl shadow-sm border border-border p-6 space-y-4 ${isArabicOnly ? 'border-r-4 border-r-green-500' : ''}`} dir={isArabicOnly ? 'rtl' : undefined}>
+    <div className={`bg-card rounded-2xl shadow-card border border-border p-6 space-y-4 ${isArabicOnly ? 'border-r-4 border-r-brand-olive' : ''}`} dir={isArabicOnly ? 'rtl' : undefined}>
       {/* Question Text */}
       <div className="flex items-start gap-3">
         {questionNumber && (
@@ -240,7 +299,7 @@ export function QuestionCard({
           </div>
         )}
         <div className="flex-1">
-          <h3 className="text-lg font-semibold text-secondary">
+          <h3 className="text-lg font-semibold text-foreground">
             {question}
             {required && <span className="text-destructive ml-1">*</span>}
           </h3>
@@ -339,26 +398,40 @@ export function QuestionCard({
           ) : null)
         )}
 
-        {/* Text Field - Single-line text input */}
+        {/* Text Field - supports required, min_length, max_length, pattern (regex), validationMessage */}
         {normalizedType === "text_field" && (
-          <Input
-            type="text"
-            value={textValue}
-            onChange={(e) => setTextValue(e.target.value)}
-            placeholder="Type your answer here..."
-            maxLength={maxLength}
-            required={required}
-          />
+          <div className="space-y-1">
+            <Input
+              type="text"
+              value={textValue}
+              onChange={(e) => {
+                const val = e.target.value;
+                setTextValue(val);
+                setTextError(validateTextInput(val));
+              }}
+              onBlur={() => setTextError(validateTextInput(textValue))}
+              placeholder="Type your answer here..."
+              maxLength={maxLength}
+              required={required}
+              className={textError ? "border-destructive" : undefined}
+            />
+            {textError && <p className="text-sm text-destructive">{textError}</p>}
+          </div>
         )}
 
-        {/* Text Area - Multi-line textarea */}
+        {/* Text Area - supports required, min_length, max_length, pattern (regex), validationMessage */}
         {normalizedType === "text_area" && (
           <div className="space-y-2">
             <Textarea
               value={textValue}
-              onChange={(e) => setTextValue(e.target.value)}
+              onChange={(e) => {
+                const val = e.target.value;
+                setTextValue(val);
+                setTextError(validateTextInput(val));
+              }}
+              onBlur={() => setTextError(validateTextInput(textValue))}
               placeholder="Type your answer here..."
-              className="min-h-[100px] resize-none"
+              className={`min-h-[100px] resize-none ${textError ? "border-destructive" : ""}`}
               maxLength={maxLength}
               required={required}
             />
@@ -367,6 +440,7 @@ export function QuestionCard({
                 {textValue.length} / {maxLength} characters
               </div>
             )}
+            {textError && <p className="text-sm text-destructive">{textError}</p>}
           </div>
         )}
 
@@ -460,14 +534,29 @@ export function QuestionCard({
 
         {/* Dropdown List - Select dropdown */}
         {normalizedType === "dropdown_list" && (
-          (isBilingual && optionsBilingual.length > 0 ? (
+          constraints?.searchable ? (
+            <div className="space-y-2">
+              <Input type="search" value={choiceSearch}
+                aria-label={/[\u0600-\u06ff]/.test(question ?? "") ? "بحث في الخيارات" : "Search choices"}
+                onChange={event => setChoiceSearch(event.target.value)} />
+              <Select value={selectedDropdown} onValueChange={setSelectedDropdown}>
+                <SelectTrigger className="w-full"><SelectValue /></SelectTrigger>
+                <SelectContent>
+                  {(isBilingual ? safeDropdownOptionsBilingual.map(option => `${option.en} / ${option.ar}`)
+                    : safeDropdownOptions).filter(option => option === selectedDropdown
+                      || option.toLocaleLowerCase().includes(choiceSearch.trim().toLocaleLowerCase()))
+                    .map(option => <SelectItem key={option} value={option}>{option}</SelectItem>)}
+                </SelectContent>
+              </Select>
+            </div>
+          ) : isBilingual && safeDropdownOptionsBilingual.length > 0 ? (
             <div className="space-y-2">
               <Select value={selectedDropdown} onValueChange={setSelectedDropdown}>
                 <SelectTrigger className="w-full">
                   <SelectValue placeholder="Select an option..." />
                 </SelectTrigger>
                 <SelectContent>
-                  {optionsBilingual.map((option, idx) => (
+                  {safeDropdownOptionsBilingual.map((option, idx) => (
                     <SelectItem key={idx} value={option.en}>
                       {option.en} / {option.ar}
                     </SelectItem>
@@ -475,20 +564,20 @@ export function QuestionCard({
                 </SelectContent>
               </Select>
             </div>
-          ) : options.length > 0 ? (
+          ) : safeDropdownOptions.length > 0 ? (
             <Select value={selectedDropdown} onValueChange={setSelectedDropdown}>
               <SelectTrigger className="w-full">
                 <SelectValue placeholder="Select an option..." />
               </SelectTrigger>
               <SelectContent>
-                {options.map((option, idx) => (
+                {safeDropdownOptions.map((option, idx) => (
                   <SelectItem key={idx} value={option}>
                     {option}
                   </SelectItem>
                 ))}
               </SelectContent>
             </Select>
-          ) : null)
+          ) : null
         )}
 
         {/* Star Rating - Interactive star rating component */}
@@ -606,26 +695,77 @@ export function QuestionCard({
           ) : null)
         )}
 
-        {/* Number Input */}
-        {normalizedType === "number" && (
-          <Input
-            type="number"
-            value={numberValue}
-            onChange={(e) => setNumberValue(e.target.value)}
-            placeholder="Enter a number..."
-            required={required}
-          />
-        )}
+        {/* Number Input - supports minValue/maxValue and validationMessage from BE */}
+        {normalizedType === "number" && (() => {
+          if (components?.length) {
+            const arabic = /[\u0600-\u06ff]/.test(question ?? "");
+            return <div className="space-y-2">
+              {components.map(component => <label key={component.id} className="block text-sm">
+                {component.label[arabic ? "ar" : "en"]}
+                <Input type="number" min={component.minimum} max={component.maximum}
+                  step={component.integer ? 1 : "any"} required={required} />
+              </label>)}
+            </div>;
+          }
+          const validateNumber = (val: string) => {
+            if (!val.trim()) {
+              return required ? (validationMessage || "This field is required.") : null;
+            }
+            const n = Number(val);
+            if (!Number.isFinite(n) || validation?.integer && !Number.isInteger(n)) {
+              return validationMessage || "Please enter a valid number.";
+            }
+            if (numberMin != null && n < numberMin) {
+              return validationMessage || `Value must be at least ${numberMin}.`;
+            }
+            if (numberMax != null && n > numberMax) {
+              return validationMessage || `Value must be at most ${numberMax}.`;
+            }
+            return null;
+          };
+          return (
+            <div className="space-y-1">
+              <Input
+                type="number"
+                value={numberValue}
+                onChange={(e) => {
+                  const val = e.target.value;
+                  setNumberValue(val);
+                  setNumberError(validateNumber(val));
+                }}
+                onBlur={() => setNumberError(validateNumber(numberValue))}
+                placeholder="Enter a number..."
+                required={required}
+                min={numberMin}
+                max={numberMax}
+                step={validation?.integer ? 1 : "any"}
+                className={numberError ? "border-destructive" : undefined}
+              />
+              {numberError && (
+                <p className="text-sm text-destructive">{numberError}</p>
+              )}
+            </div>
+          );
+        })()}
 
-        {/* Email Input */}
+        {/* Email Input - supports required, pattern (regex), validationMessage */}
         {normalizedType === "email" && (
-          <Input
-            type="email"
-            value={emailValue}
-            onChange={(e) => setEmailValue(e.target.value)}
-            placeholder="Enter your email..."
-            required={required}
-          />
+          <div className="space-y-1">
+            <Input
+              type="email"
+              value={emailValue}
+              onChange={(e) => {
+                const val = e.target.value;
+                setEmailValue(val);
+                setEmailError(validateTextInput(val));
+              }}
+              onBlur={() => setEmailError(validateTextInput(emailValue))}
+              placeholder="Enter your email..."
+              required={required}
+              className={emailError ? "border-destructive" : undefined}
+            />
+            {emailError && <p className="text-sm text-destructive">{emailError}</p>}
+          </div>
         )}
       </div>
 
@@ -691,6 +831,12 @@ export function QuestionCard({
                 )}
 
                 {/* Skip Logic */}
+                {constraints && Object.keys(constraints).length > 0 && (
+                  <div className="space-y-1">
+                    <span className="text-xs font-medium text-muted-foreground block">Control constraints</span>
+                    <pre className="whitespace-pre-wrap rounded-md bg-muted/50 p-2 text-xs">{JSON.stringify(constraints, null, 2)}</pre>
+                  </div>
+                )}
                 {skip_logic && (
                   <div className="space-y-1">
                     <span className="text-xs font-medium text-muted-foreground uppercase tracking-wider block">

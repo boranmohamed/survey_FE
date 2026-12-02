@@ -48,4 +48,29 @@ export function toPlannerLanguageCode(input: string): PlannerLanguageCode {
   return "en";
 }
 
+/**
+ * Convert planner/backend language code (or loosely-typed label) back into
+ * the UI/DB representation used by surveys.
+ *
+ * - "en" | "english"      -> "English"
+ * - "ar" | "arabic"       -> "Arabic"
+ * - "both" | "bilingual"  -> "Bilingual"
+ *
+ * Any unknown/empty value safely falls back to "English".
+ */
+export function fromPlannerLanguageCode(
+  input: string | null | undefined,
+): "English" | "Arabic" | "Bilingual" {
+  const normalized = (input ?? "").trim().toLowerCase();
 
+  if (normalized === "ar" || normalized === "arabic") {
+    return "Arabic";
+  }
+
+  if (normalized === "both" || normalized === "bilingual") {
+    return "Bilingual";
+  }
+
+  // Default + all variants of "en"/"english"/empty go to English
+  return "English";
+}

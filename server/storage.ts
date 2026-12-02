@@ -80,7 +80,7 @@ export class MemoryStorage implements IStorage {
       status: insertSurvey.status || "draft",
       createdAt: now,
       updatedAt: now,
-      structure: insertSurvey.structure || null,
+      structure: null,
     };
     this.surveys.push(survey);
     return survey;

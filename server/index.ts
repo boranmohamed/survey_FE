@@ -1,15 +1,15 @@
 // Load environment variables from .env file FIRST
 // This must happen before any other imports that might use process.env
 import "dotenv/config";
+import { redactCredentials, redactErrorBody } from "./credentialRedaction";
 import { config } from "dotenv";
-import { resolve } from "path";
-import { fileURLToPath } from "url";
-import { dirname } from "path";
+import { dirname, resolve } from "path";
 
-// Get the directory of the current file and resolve .env from project root
-const __filename = fileURLToPath(import.meta.url);
-const __dirname = dirname(__filename);
-const envPath = resolve(__dirname, "..", ".env");
+// Resolve from the launched entry point in both source (server/index.ts) and
+// bundled (dist/index.cjs) modes. The production bundle is CommonJS, where
+// import.meta.url is unavailable.
+const entryPath = resolve(process.argv[1] || process.cwd());
+const envPath = resolve(dirname(entryPath), "..", ".env");
 
 // Explicitly load .env file to ensure it's loaded from the correct path
 // (dotenv/config already loaded it, but this ensures the path is correct)
@@ -52,22 +52,31 @@ app.use(
 
 app.use(express.urlencoded({ extended: false }));
 
-// CORS middleware - allow requests from the same origin and handle preflight requests
-// Updated to allow network access from other devices on the same network
+// CORS middleware - allow same-origin, private networks, and configurable extra origins.
+// Set CORS_ALLOWED_ORIGINS env var to a comma-separated list of allowed origins for deployment
+// e.g. CORS_ALLOWED_ORIGINS=https://survey.company.com,https://admin.company.com
 app.use((req, res, next) => {
-  // Allow requests from the same origin (localhost with any port) or from network IPs
   const origin = req.headers.origin;
   if (origin) {
-    // Allow requests from localhost, 127.0.0.1, or any IP on the local network
-    const allowedOrigins = [
-      /^http:\/\/localhost(:\d+)?$/,
-      /^http:\/\/127\.0\.0\.1(:\d+)?$/,
-      /^http:\/\/192\.168\.\d+\.\d+(:\d+)?$/, // Local network IPs (192.168.x.x)
-      /^http:\/\/10\.\d+\.\d+\.\d+(:\d+)?$/,  // Private network IPs (10.x.x.x)
-      /^http:\/\/172\.(1[6-9]|2[0-9]|3[0-1])\.\d+\.\d+(:\d+)?$/, // Private network IPs (172.16-31.x.x)
+    // Built-in patterns: localhost, private network IPs (http + https)
+    const builtInPatterns = [
+      /^https?:\/\/localhost(:\d+)?$/,
+      /^https?:\/\/127\.0\.0\.1(:\d+)?$/,
+      /^https?:\/\/192\.168\.\d+\.\d+(:\d+)?$/,
+      /^https?:\/\/10\.\d+\.\d+\.\d+(:\d+)?$/,
+      /^https?:\/\/172\.(1[6-9]|2[0-9]|3[0-1])\.\d+\.\d+(:\d+)?$/,
     ];
-    
-    const isAllowed = allowedOrigins.some(pattern => pattern.test(origin));
+
+    // Extra origins from env var (comma-separated, e.g. "https://survey.company.com")
+    const extraOrigins = (process.env.CORS_ALLOWED_ORIGINS || "")
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+    const isAllowed =
+      builtInPatterns.some((pattern) => pattern.test(origin)) ||
+      extraOrigins.includes(origin);
+
     if (isAllowed) {
       res.setHeader("Access-Control-Allow-Origin", origin);
     }
@@ -119,23 +128,17 @@ function getLocalIPAddress(): string {
 app.use((req, res, next) => {
   const start = Date.now();
   const path = req.path;
-  let capturedJsonResponse: Record<string, any> | undefined = undefined;
 
   const originalResJson = res.json;
   res.json = function (bodyJson, ...args) {
-    capturedJsonResponse = bodyJson;
-    return originalResJson.apply(res, [bodyJson, ...args]);
+    const body = res.statusCode >= 400 ? redactErrorBody(bodyJson) : bodyJson;
+    return originalResJson.apply(res, [body, ...args]);
   };
 
   res.on("finish", () => {
     const duration = Date.now() - start;
     if (path.startsWith("/api")) {
-      let logLine = `${req.method} ${path} ${res.statusCode} in ${duration}ms`;
-      if (capturedJsonResponse) {
-        logLine += ` :: ${JSON.stringify(capturedJsonResponse)}`;
-      }
-
-      log(logLine);
+      log(redactCredentials(`${req.method} ${path} ${res.statusCode} in ${duration}ms`));
     }
   });
 
@@ -147,12 +150,12 @@ app.use((req, res, next) => {
 
   app.use((err: any, _req: Request, res: Response, next: NextFunction) => {
     const status = err.status || err.statusCode || 500;
-    const message = err.message || "Internal Server Error";
+    const message = redactCredentials(err.message || "Internal Server Error");
 
-    console.error("Internal Server Error:", err);
+    console.error("Internal Server Error", { status });
 
     if (res.headersSent) {
-      return next(err);
+      return next(new Error(message));
     }
 
     return res.status(status).json({ message });

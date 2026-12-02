@@ -6,16 +6,35 @@ export default {
   theme: {
     extend: {
       borderRadius: {
-        lg: ".5625rem", /* 9px */
-        md: ".375rem", /* 6px */
-        sm: ".1875rem", /* 3px */
+        lg: "var(--radius)",
+        md: "calc(var(--radius) - 2px)",
+        sm: "calc(var(--radius) - 4px)",
+        xl: "calc(var(--radius) + 4px)",
+        "2xl": "calc(var(--radius) + 8px)",
+      },
+      boxShadow: {
+        card: "0 6px 20px rgba(10, 21, 47, 0.08)",
+        "card-hover": "0 12px 28px rgba(10, 21, 47, 0.12)",
+        soft: "0 2px 8px rgba(10, 21, 47, 0.06)",
       },
       colors: {
-        // Flat / base colors (regular buttons)
         background: "hsl(var(--background) / <alpha-value>)",
         foreground: "hsl(var(--foreground) / <alpha-value>)",
         border: "hsl(var(--border) / <alpha-value>)",
         input: "hsl(var(--input) / <alpha-value>)",
+        ring: "hsl(var(--ring) / <alpha-value>)",
+        brand: {
+          navy: "hsl(var(--brand-navy) / <alpha-value>)",
+          teal: "hsl(var(--brand-teal) / <alpha-value>)",
+          blue: "hsl(var(--brand-blue) / <alpha-value>)",
+          purple: "hsl(var(--brand-purple) / <alpha-value>)",
+          brown: "hsl(var(--brand-brown) / <alpha-value>)",
+          mint: "hsl(var(--brand-mint) / <alpha-value>)",
+          beige: "hsl(var(--brand-beige) / <alpha-value>)",
+          tan: "hsl(var(--brand-tan) / <alpha-value>)",
+          wine: "hsl(var(--brand-wine) / <alpha-value>)",
+          olive: "hsl(var(--brand-olive) / <alpha-value>)",
+        },
         card: {
           DEFAULT: "hsl(var(--card) / <alpha-value>)",
           foreground: "hsl(var(--card-foreground) / <alpha-value>)",
@@ -51,7 +70,6 @@ export default {
           foreground: "hsl(var(--destructive-foreground) / <alpha-value>)",
           border: "var(--destructive-border)",
         },
-        ring: "hsl(var(--ring) / <alpha-value>)",
         chart: {
           "1": "hsl(var(--chart-1) / <alpha-value>)",
           "2": "hsl(var(--chart-2) / <alpha-value>)",
@@ -68,25 +86,21 @@ export default {
         "sidebar-primary": {
           DEFAULT: "hsl(var(--sidebar-primary) / <alpha-value>)",
           foreground: "hsl(var(--sidebar-primary-foreground) / <alpha-value>)",
-          border: "var(--sidebar-primary-border)",
         },
         "sidebar-accent": {
           DEFAULT: "hsl(var(--sidebar-accent) / <alpha-value>)",
           foreground: "hsl(var(--sidebar-accent-foreground) / <alpha-value>)",
-          border: "var(--sidebar-accent-border)"
         },
         status: {
-          online: "rgb(34 197 94)",
-          away: "rgb(245 158 11)",
-          busy: "rgb(239 68 68)",
-          offline: "rgb(156 163 175)",
+          online: "hsl(79 28% 48%)",
+          away: "hsl(28 38% 43%)",
+          busy: "hsl(321 65% 36%)",
+          offline: "hsl(24 28% 75%)",
         },
       },
       fontFamily: {
         sans: ["var(--font-sans)"],
         display: ["var(--font-display)"],
-        serif: ["var(--font-serif)"],
-        mono: ["var(--font-mono)"],
       },
       keyframes: {
         "accordion-down": {

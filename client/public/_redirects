@@ -1,0 +1,3 @@
+# SPA fallback: serve index.html for all routes under /survey_builder/
+# This fixes Netlify 404s on page refresh or direct URL access
+/survey_builder/* /survey_builder/index.html 200

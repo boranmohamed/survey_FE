@@ -1,18 +1,25 @@
-import { useState } from "react";
+import { useState, useEffect, useRef } from "react";
 import { useLocation } from "wouter";
 import { motion, AnimatePresence } from "framer-motion";
-import { Globe, Smartphone, Link as LinkIcon, Sparkles, Wand2, Lightbulb, ArrowRight, Save, Layout, RefreshCw, Paperclip, X } from "lucide-react";
+import { withBasePath } from "@/lib/basePath";
+import { Globe, Smartphone, Link as LinkIcon, Sparkles, Wand2, Lightbulb, ArrowRight, Layout, RefreshCw, Paperclip, X, Loader2 } from "lucide-react";
 import { useForm } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { z } from "zod";
-import { toPlannerLanguageCode } from "@/lib/language";
+import { toPlannerLanguageCode, fromPlannerLanguageCode } from "@/lib/language";
 import { cn } from "@/lib/utils";
-import { getText, getUserLanguagePreference } from "@/lib/bilingual";
+import { getText, getUserLanguagePreference, type BilingualText, type UserLanguage } from "@/lib/bilingual";
+import { useToast } from "@/hooks/use-toast";
+import { UpdateCannotFinalizeError } from "@/lib/updateCannotFinalizeError";
+import {
+  applyDocumentLocale,
+  localeFromSurveyLanguage,
+  resolveInitialDocumentLocale,
+} from "@/lib/documentLocale";
 
 import {
   useCreateSurvey,
   useUpdateSurvey,
-  useGenerateSurvey,
   useGenerateSurveyFast,
   useRephrasePrompt,
   useCreateSurveyPlan,
@@ -20,13 +27,36 @@ import {
   useRejectSurveyPlan,
   PromptValidationError,
 } from "@/hooks/use-surveys";
-import { SurveyPlanResponse } from "@shared/routes";
-import { getSurveyPlan, generateValidateFixQuestions } from "@/lib/plannerBackend";
+import { SurveyPlanResponse, type PreparationActivity } from "@shared/routes";
+import {
+  getGenerationCapabilities,
+  getSurveyPlan,
+  reviseSurveyPlanStructure,
+  type SurveyPlanStructureRevision,
+} from "@/lib/plannerBackend";
+import { BaseLink } from "@/components/BaseLink";
 import { Stepper } from "@/components/Stepper";
 import { HistorySidebar } from "@/components/HistorySidebar";
+import { AppBrandHeader } from "@/components/AppBrandHeader";
+import { ConfigAssistantPanel } from "@/components/ConfigAssistantPanel";
 import { CollectionModeCard } from "@/components/CollectionModeCard";
 import { CounterInput } from "@/components/CounterInput";
 import { BlueprintReview } from "@/components/BlueprintReview";
+import { SurveyMemorySuggestionButton } from "@/components/SurveyMemorySuggestionButton";
+import { SurveyMemoryDecisionDialog } from "@/components/SurveyMemoryDecisionDialog";
+import {
+  generateMemoryPayload,
+  MemoryDecisionRequiredError,
+  type GenerateMemoryPreflight,
+  type MemoryCandidate,
+} from "@/lib/surveyMemory";
+import { advertisesStagedReview, newGenerationRequestId } from "@/lib/generationReliability";
+import {
+  isStagedSurveyPlanResponse,
+  mapPlanPagesToStagedSections,
+  saveStagedMeta,
+  stagedMetaFromPlan,
+} from "@/lib/stagedReview";
 
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -36,6 +66,7 @@ import { Switch } from "@/components/ui/switch";
 import { Badge } from "@/components/ui/badge";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Tooltip, TooltipTrigger, TooltipContent } from "@/components/ui/tooltip";
+import { VoiceInputButton } from "@/components/VoiceInputButton";
 import {
   Dialog,
   DialogContent,
@@ -65,6 +96,17 @@ const metadataSchema = z.object({
 });
 
 type Step = "metadata" | "ai-config" | "blueprint";
+
+type MemoryContinuation = {
+  preflight: GenerateMemoryPreflight;
+  promptSnapshot: string;
+  confirmedSuggestions: MemoryCandidate[];
+  selectedMemoryIds: string[];
+};
+
+type SurveyAiModel = "gpt-5.4-mini" | "gpt-5.1-codex-mini" | "gpt-5.3-codex" | "gpt-5-mini" | "qwen3:32b" | "gpt-oss:20b";
+
+const DEFAULT_AI_MODEL: SurveyAiModel = "gpt-oss:20b";
 
 /**
  * Combines English and Arabic titles for bilingual surveys.
@@ -97,8 +139,25 @@ function combineBilingualTitle(english: string, arabic: string): string {
   return "";
 }
 
+function getCompatiblePageTitle(page: unknown, userLang: UserLanguage): string {
+  const compatiblePage = page as { title?: BilingualText; name?: BilingualText } | null;
+  return getText(compatiblePage?.title ?? compatiblePage?.name, userLang);
+}
+
+function getCompatiblePlanTitle(plan: unknown, userLang: UserLanguage): string {
+  const compatiblePlan = plan as {
+    title?: BilingualText;
+    conflict_resolution?: { resolved_title?: BilingualText };
+  } | null;
+  return getText(
+    compatiblePlan?.title ?? compatiblePlan?.conflict_resolution?.resolved_title,
+    userLang,
+  );
+}
+
 export default function ConfigPage() {
   const [, setLocation] = useLocation();
+  const { toast } = useToast();
   const [currentStep, setCurrentStep] = useState<Step>("metadata");
   const [surveyId, setSurveyId] = useState<number | null>(null);
   const [showRephraseDialog, setShowRephraseDialog] = useState(false);
@@ -108,9 +167,28 @@ export default function ConfigPage() {
   const [aiPrompt, setAiPrompt] = useState("");
   const [numQuestions, setNumQuestions] = useState(5);
   const [numPages, setNumPages] = useState(1);
+  const [selectedModel, setSelectedModel] = useState<SurveyAiModel>(DEFAULT_AI_MODEL);
   const [reviewPlan, setReviewPlan] = useState(true);
+  /** Opt-in section-level staged review; only sent when true. */
+  const [reviewStages, setReviewStages] = useState(false);
+  const [stagedReviewAvailable, setStagedReviewAvailable] = useState(false);
   const [blueprint, setBlueprint] = useState<any>(null);
+  const [reviewLocale, setReviewLocale] = useState<{ threadId: string; language: UserLanguage }>();
   const [threadId, setThreadId] = useState<string | null>(null);
+  // Request-local only: never stored in the survey, history, or localStorage.
+  const [selectedMemoryIds, setSelectedMemoryIds] = useState<string[]>([]);
+  const selectedMemoryIdsRef = useRef<string[]>([]);
+  const plannedMemoryIdsRef = useRef<string[]>([]);
+  const generateInFlightRef = useRef(false);
+  const generationAttemptRef = useRef<{ fingerprint: string; requestId: string } | null>(null);
+  const [memoryPreflight, setMemoryPreflight] = useState<GenerateMemoryPreflight | null>(null);
+  const [memoryPromptSnapshot, setMemoryPromptSnapshot] = useState("");
+  const [memoryContinuationBusy, setMemoryContinuationBusy] = useState(false);
+  const handleSelectedMemoryIdsChange = (memoryIds: string[]) => {
+    const exactSelection = Array.from(new Set(memoryIds.filter(Boolean))).slice(0, 6);
+    selectedMemoryIdsRef.current = exactSelection;
+    setSelectedMemoryIds(exactSelection);
+  };
   /**
    * Toggle behavior:
    * - ON  => use the planner API (POST to create plan, then GET to retrieve it)
@@ -129,19 +207,40 @@ export default function ConfigPage() {
   // Hooks
   const createSurvey = useCreateSurvey();
   const updateSurvey = useUpdateSurvey();
-  const generateSurvey = useGenerateSurvey();
   const generateSurveyFast = useGenerateSurveyFast();
   const rephrasePrompt = useRephrasePrompt();
   const createSurveyPlan = useCreateSurveyPlan();
   const approveSurveyPlan = useApproveSurveyPlan();
   const rejectSurveyPlan = useRejectSurveyPlan();
 
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const reviewThread = params.get("review");
+    const reviewSurvey = Number(params.get("survey"));
+    if (!reviewThread || !Number.isSafeInteger(reviewSurvey) || reviewSurvey < 1) return;
+    let active = true;
+    getSurveyPlan(reviewThread).then(saved => {
+      if (!active || saved.approval_status === "approved") return;
+      setSurveyId(reviewSurvey);
+      setThreadId(reviewThread);
+      setBlueprint(saved);
+      setCurrentStep("blueprint");
+    }).catch(() => {
+      if (active) toast({ title: "Could not reopen the saved plan", variant: "destructive" });
+    });
+    return () => { active = false; };
+  }, []);
+
+  // Restore last document locale into the form so refresh keeps html lang/dir.
+  const initialSurveyLanguage =
+    resolveInitialDocumentLocale() === "ar" ? "Arabic" : "English";
+
   const form = useForm<z.infer<typeof metadataSchema>>({
     resolver: zodResolver(metadataSchema),
     defaultValues: {
       name: "",
       type: "",
-      language: "English",
+      language: initialSurveyLanguage,
       collectionMode: "web",
       nameArabic: "",
     },
@@ -149,6 +248,30 @@ export default function ConfigPage() {
 
   // Watch language field to conditionally show bilingual inputs
   const selectedLanguage = form.watch("language");
+
+  // Probe backend for staged (section) review capability on AI Builder.
+  useEffect(() => {
+    if (currentStep !== "ai-config") return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const caps = await getGenerationCapabilities();
+        if (!cancelled) {
+          setStagedReviewAvailable(advertisesStagedReview(caps));
+        }
+      } catch {
+        if (!cancelled) setStagedReviewAvailable(false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [currentStep]);
+
+  // Keep document <html lang/dir> in sync with survey language (RTL for Arabic).
+  useEffect(() => {
+    applyDocumentLocale(localeFromSurveyLanguage(selectedLanguage));
+  }, [selectedLanguage]);
 
   /**
    * Handle file selection - reads the file as text and stores it
@@ -224,17 +347,51 @@ export default function ConfigPage() {
         setSurveyId(newSurvey.id);
       }
     } catch (error) {
-      // If database is not configured, use a temporary ID for frontend-only flow
-      if (!surveyId) {
-        setSurveyId(Date.now()); // Temporary ID for frontend-only mode
-      }
-      console.warn("Survey creation/update failed, continuing in frontend-only mode:", error);
+      console.error("Survey creation/update failed:", error);
+      return;
     }
-    // Always move to next step, even if API call failed
     setCurrentStep("ai-config");
   };
 
-  const handleGenerate = async () => {
+  const handleGenerate = async (continuation?: MemoryContinuation) => {
+    if (generateInFlightRef.current) return;
+    const promptSnapshot = continuation?.promptSnapshot ?? aiPrompt.trim();
+    if (!promptSnapshot || (continuation && aiPrompt.trim() !== promptSnapshot)) {
+      setMemoryPreflight(null);
+      return;
+    }
+    generateInFlightRef.current = true;
+    setMemoryContinuationBusy(Boolean(continuation));
+    const model = selectedModel || DEFAULT_AI_MODEL;
+    const selectedMemoryIdsForRequest = continuation?.selectedMemoryIds.slice(0, 6) ?? [];
+    const generationFingerprint = JSON.stringify({
+      mode: isPromptEnabled ? "planner" : "fast",
+      prompt: promptSnapshot,
+      title: form.getValues("name"),
+      titleArabic: form.getValues("nameArabic") || "",
+      type: form.getValues("type"),
+      language: form.getValues("language"),
+      numQuestions,
+      numPages,
+      model,
+      fileName: attachedFile?.name || "",
+      fileContent,
+    });
+    if (!generationAttemptRef.current || generationAttemptRef.current.fingerprint !== generationFingerprint) {
+      generationAttemptRef.current = {
+        fingerprint: generationFingerprint,
+        requestId: newGenerationRequestId(),
+      };
+    }
+    const generationRequestId = generationAttemptRef.current.requestId;
+    const memoryPayload = generateMemoryPayload(
+      continuation ? {
+        prompt_fingerprint: continuation.preflight.prompt_fingerprint,
+        confirmed_suggestions: continuation.confirmedSuggestions,
+      } : undefined,
+      selectedMemoryIdsForRequest,
+    );
+
     // Ensure we have a surveyId before generating
     // If surveyId is null, create a survey first with current form values
     let currentSurveyId = surveyId;
@@ -278,13 +435,21 @@ export default function ConfigPage() {
         }
         // Build the request object with optional file attachment fields
         const createRequest: any = {
-          prompt: aiPrompt,
+          prompt: promptSnapshot,
           title: surveyTitle,
           type: formValues.type,
           language: plannerLanguage,
-          numQuestions,
-          numPages,
+          ...memoryPayload,
+          generation_request_id: generationRequestId,
+          review_plan: reviewPlan,
         };
+        // Opt-in only: omit review_stages for the legacy approve→generate flow.
+        if (reviewStages) {
+          createRequest.review_stages = true;
+          createRequest.review_plan = true;
+        }
+
+        createRequest.model = model;
         
         // Include file content and name if a file was uploaded
         // The backend expects these fields as text (not multipart/form-data)
@@ -297,8 +462,10 @@ export default function ConfigPage() {
         // Step 1: Create the plan and get thread_id
         console.log("🔵 Creating survey plan with planner API...");
         let createResponse;
+        plannedMemoryIdsRef.current = selectedMemoryIdsForRequest;
         try {
           createResponse = await createSurveyPlan.mutateAsync(createRequest);
+          setMemoryPreflight(null);
         } catch (error) {
           // Check if this is a prompt validation error with a suggested prompt
           if (error instanceof PromptValidationError && error.suggestedPrompt) {
@@ -319,13 +486,18 @@ export default function ConfigPage() {
         }
         console.log("✅ Plan created, thread_id:", newThreadId);
 
-        // Step 2: Retrieve the full plan
+        // Prefer the plan already returned by create (avoids a second download that
+        // can hang the UI on large census payloads). Fall back to GET when absent.
         setThreadId(newThreadId);
-        // Call the backend function directly
-        const planResponse = await getSurveyPlan(newThreadId);
-        console.log("📋 Received plan from planner API:", planResponse);
-        console.log("📋 Plan pages:", planResponse?.plan?.pages);
-        console.log("📋 Approval status:", planResponse?.approval_status);
+        const embeddedPlan = (createResponse as SurveyPlanResponse).plan;
+        const planResponse =
+          embeddedPlan?.pages && Array.isArray(embeddedPlan.pages) && embeddedPlan.pages.length > 0
+            ? (createResponse as SurveyPlanResponse)
+            : await getSurveyPlan(newThreadId);
+        console.log("📋 Using plan from", embeddedPlan?.pages?.length ? "create response" : "GET", {
+          pages: planResponse?.plan?.pages?.length,
+          approval_status: planResponse?.approval_status,
+        });
 
         // Validate that plan has the expected structure
         if (!planResponse || !planResponse.plan || !planResponse.plan.pages || !Array.isArray(planResponse.plan.pages) || planResponse.plan.pages.length === 0) {
@@ -333,7 +505,14 @@ export default function ConfigPage() {
           throw new Error("The generated plan does not have the expected structure. Please try again.");
         }
 
-        if (reviewPlan) {
+        generationAttemptRef.current = null;
+
+        if (planResponse.plan?.review_stages === true) {
+          setReviewStages(true);
+          setReviewPlan(true);
+        }
+
+        if (reviewPlan || reviewStages || planResponse.plan?.review_stages === true) {
           // Store the full planner response
           console.log("✅ Setting blueprint and moving to review step");
           console.log("📋 Blueprint data:", planResponse);
@@ -354,7 +533,7 @@ export default function ConfigPage() {
                 // The actual questions will be generated later during approval
                 const questionCount = page.section_brief.question_count || 0;
                 return {
-                  title: getText(page.name, userLang) || `Section ${idx + 1}`,
+                  title: getCompatiblePageTitle(page, userLang) || `Section ${idx + 1}`,
                   questions: Array.from({ length: questionCount }, (_, qIdx) => ({
                     text: `Question ${qIdx + 1} (to be generated)`,
                     type: 'text', // Default type, will be determined during generation
@@ -365,9 +544,9 @@ export default function ConfigPage() {
               } else if (page.question_specs && page.question_specs.length > 0) {
                 // Legacy format: use question_specs
                 return {
-                  title: getText(page.name, userLang) || `Section ${idx + 1}`,
+                  title: getCompatiblePageTitle(page, userLang) || `Section ${idx + 1}`,
                   questions: page.question_specs.map((spec) => ({
-                    text: spec.intent,
+                    text: spec.intent ?? "",
                     type: spec.question_type,
                     options: spec.options_hint && spec.options_hint.length > 0 ? spec.options_hint : undefined,
                   })),
@@ -375,12 +554,12 @@ export default function ConfigPage() {
               } else {
                 // No section_brief or question_specs - create empty section
                 return {
-                  title: getText(page.name, userLang) || `Section ${idx + 1}`,
+                  title: getCompatiblePageTitle(page, userLang) || `Section ${idx + 1}`,
                   questions: [],
                 };
               }
             }),
-            suggestedName: getText(planResponse.plan.title, userLang),
+            suggestedName: getCompatiblePlanTitle(planResponse.plan, userLang),
           };
 
           try {
@@ -403,7 +582,7 @@ export default function ConfigPage() {
               console.warn("Failed to save to localStorage:", e);
             }
           }
-          setLocation(`/builder/${currentSurveyId}`);
+          setLocation(withBasePath(`/builder/${currentSurveyId}`));
         }
       } else {
         // Toggle OFF: Use existing external backend (Anomaly)
@@ -413,18 +592,23 @@ export default function ConfigPage() {
           surveyTitle = combineBilingualTitle(formValues.name, formValues.nameArabic || "");
         }
         const request = {
-          prompt: aiPrompt,
+          prompt: promptSnapshot,
           numQuestions,
           numPages,
           language: formValues.language,
           // Include title and type for external backend (required fields)
           title: surveyTitle,
           type: formValues.type,
+          // Include model if selected
+          model,
+          ...memoryPayload,
+          generation_request_id: generationRequestId,
         } as const;
 
         let plan;
         try {
           plan = await generateSurveyFast.mutateAsync(request);
+          setMemoryPreflight(null);
         } catch (error) {
           // Check if this is a prompt validation error with a suggested prompt
           if (error instanceof PromptValidationError && error.suggestedPrompt) {
@@ -446,6 +630,8 @@ export default function ConfigPage() {
           console.error("❌ Invalid plan structure received:", plan);
           throw new Error("The generated plan does not have the expected structure. Please try again.");
         }
+
+        generationAttemptRef.current = null;
 
         // Extract thread_id from the plan response (stored by postSurveyPlanFast for fast mode)
         // The Anomaly backend returns survey.id which is the thread_id
@@ -485,13 +671,25 @@ export default function ConfigPage() {
             console.warn("Failed to save to localStorage:", e);
           }
         }
-        setLocation(`/builder/${currentSurveyId}`);
+        setLocation(withBasePath(`/builder/${currentSurveyId}`));
       }
     } catch (err) {
+      if (err instanceof MemoryDecisionRequiredError) {
+        if (aiPrompt.trim() === promptSnapshot) {
+          setMemoryPromptSnapshot(promptSnapshot);
+          setMemoryPreflight(err.preflight);
+        }
+        return;
+      }
       // Error handled by hook toast
       console.error("❌ Error in handleGenerate:", err);
+    } finally {
+      generateInFlightRef.current = false;
+      setMemoryContinuationBusy(false);
     }
   };
+
+  const languageHintForVoice = selectedLanguage === "Arabic" ? "ar" : selectedLanguage === "Bilingual" ? "both" : "en";
 
   /**
    * Handle the rephrase button click - opens dialog and triggers API call
@@ -533,20 +731,84 @@ export default function ConfigPage() {
     return plan && 'plan' in plan && 'approval_status' in plan && 'thread_id' in plan;
   };
 
-  const handleBlueprintApprove = async () => {
+  const handleBlueprintRevision = async (revision: SurveyPlanStructureRevision) => {
+    if (!threadId) throw new Error("This plan cannot be edited until it has a thread ID.");
+    const revised = await reviseSurveyPlanStructure(threadId, {
+      ...revision,
+      expected_version: blueprint && isPlannerResponse(blueprint) ? blueprint.version ?? blueprint.plan?.version : undefined,
+    });
+    if (surveyId) {
+      const url = new URL(window.location.href);
+      url.searchParams.set("review", threadId);
+      url.searchParams.set("survey", String(surveyId));
+      window.history.replaceState(window.history.state, "", url);
+    }
+    setBlueprint(revised);
+    toast({
+      title: "Plan updated",
+      description: "Review the saved plan version and approve it to generate questions.",
+    });
+  };
+
+  const handleBlueprintApprove = async (confirmBilingual = false, preparationActivity?: PreparationActivity) => {
     if (!surveyId || !blueprint) return;
 
     // Check if blueprint is from planner API (has thread_id)
     if (isPlannerResponse(blueprint) && threadId) {
+      const stagedDraft =
+        isStagedSurveyPlanResponse(blueprint) ||
+        reviewStages ||
+        (blueprint as any)?.plan?.review_stages === true;
+
       try {
-        // Call approve API endpoint
-        console.log("🔵 Approving survey plan with planner API...", threadId);
-        const approvedPlan = await approveSurveyPlan.mutateAsync(threadId);
+        // Call approve API endpoint (structure stage for staged drafts)
+        console.log(
+          stagedDraft
+            ? "🔵 Approving survey plan structure (staged)..."
+            : "🔵 Approving survey plan with planner API...",
+          threadId,
+        );
+        const approvedPlan = await approveSurveyPlan.mutateAsync({
+          thread_id: threadId,
+          confirm_bilingual: confirmBilingual,
+          preparation_activity: preparationActivity,
+          expected_version: blueprint.version ?? blueprint.plan?.version,
+          selected_model: selectedModel || DEFAULT_AI_MODEL,
+          selected_memory_ids: [...plannedMemoryIdsRef.current],
+          ...(stagedDraft ? { approve_stage: "structure" as const } : {}),
+        });
+        plannedMemoryIdsRef.current = [];
+        handleSelectedMemoryIdsChange([]);
         console.log("✅ Plan approved, received response:", approvedPlan);
+
+        // Builder reads the planner identity once on mount. Publish it before
+        // routing, including when the metadata save below is asynchronous.
+        localStorage.setItem(`survey_${surveyId}_thread_id`, threadId);
+
+        if (stagedDraft || approvedPlan.plan?.review_stages === true) {
+          const plan = approvedPlan.plan;
+          const userLang = getUserLanguagePreference(plan?.language || "en");
+          const transformedPlan = {
+            sections: mapPlanPagesToStagedSections(plan?.pages || [], userLang),
+            suggestedName: getCompatiblePlanTitle(plan, userLang),
+            review_stages: true,
+            generation_stage: plan?.generation_stage,
+            module_approvals: plan?.module_approvals,
+          };
+          if (plan) saveStagedMeta(surveyId, stagedMetaFromPlan(plan));
+          localStorage.setItem(`survey_${surveyId}_structure`, JSON.stringify(transformedPlan));
+          await updateSurvey.mutateAsync({
+            id: surveyId,
+            structure: transformedPlan,
+            language: fromPlannerLanguageCode(plan?.language || ""),
+          });
+          setLocation(withBasePath(`/builder/${surveyId}`));
+          return;
+        }
 
         // Navigate immediately after API returns 200 (success)
         // This happens before data processing to provide instant feedback
-        setLocation(`/builder/${surveyId}`);
+        setLocation(withBasePath(`/builder/${surveyId}`));
 
         // Process and save data in the background (non-blocking)
         // This ensures navigation happens immediately while data is saved
@@ -555,19 +817,8 @@ export default function ConfigPage() {
             // Update blueprint state with approved plan (includes generated_questions)
             setBlueprint(approvedPlan);
 
-            // The new API response structure already contains all the questions in generated_questions.rendered_pages
-            // So we can use that directly without waiting for generate-validate-fix
-            // Optionally call generate-validate-fix in the background (non-blocking)
-            generateValidateFixQuestions(threadId, true).then((generateResult) => {
-              console.log("✅ Generate-validate-fix completed (background):", generateResult);
-              // Log validation results if available
-              if (generateResult.validation) {
-                console.log(`📊 Validation: ${generateResult.validation.passed ? 'PASSED' : 'FAILED'}, Issues: ${generateResult.validation.issue_count}`);
-              }
-            }).catch((generateError) => {
-              // Log error but don't break the approval flow
-              console.warn("⚠️ Generate-validate-fix failed (background):", generateError);
-            });
+            // The new API response structure already contains all the questions in generated_questions.rendered_pages.
+            // We do NOT call generate-questions-stream; only generate-questions is used (e.g. from Rules page).
 
             // Transform to sections format for backward compatibility
             // Priority order:
@@ -584,7 +835,7 @@ export default function ConfigPage() {
                 // Check if generated_questions has rendered_pages array (new format)
                 if (generatedQuestions.rendered_pages && Array.isArray(generatedQuestions.rendered_pages)) {
                   const sections = generatedQuestions.rendered_pages.map((page: any, idx: number) => {
-                    const pageName = getText(page.name || page.title, userLang) || `Section ${idx + 1}`;
+                    const pageName = getCompatiblePageTitle(page, userLang) || `Section ${idx + 1}`;
                     const questions = Array.isArray(page.questions) ? page.questions : [];
                     
                     return {
@@ -605,7 +856,7 @@ export default function ConfigPage() {
                     };
                   });
                   
-                  return { sections, suggestedName: getText(approvedPlan.plan?.title, userLang) || '' };
+                  return { sections, suggestedName: getCompatiblePlanTitle(approvedPlan.plan, userLang) };
                 }
                 
                 // Fallback: try treating generated_questions as a record (old format)
@@ -613,7 +864,7 @@ export default function ConfigPage() {
                 const pages = Object.values(generatedQuestions) as any[];
                 if (Array.isArray(pages) && pages.length > 0 && pages[0]?.questions) {
                   const sections = pages.map((page: any, idx: number) => {
-                    const pageName = getText(page.name || page.title, userLang) || `Section ${idx + 1}`;
+                    const pageName = getCompatiblePageTitle(page, userLang) || `Section ${idx + 1}`;
                     const questions = Array.isArray(page.questions) ? page.questions : [];
                     
                     return {
@@ -632,7 +883,7 @@ export default function ConfigPage() {
                     };
                   });
                   
-                  return { sections, suggestedName: getText(approvedPlan.plan?.title, userLang) || '' };
+                  return { sections, suggestedName: getCompatiblePlanTitle(approvedPlan.plan, userLang) };
                 }
                 
                 return null;
@@ -643,6 +894,28 @@ export default function ConfigPage() {
             };
             
             const userLang = getUserLanguagePreference(approvedPlan.plan?.language || "en");
+
+            // Helper: safely format question text for debug logging, whether it's
+            // a plain string or a bilingual object { en, ar }.
+            const formatQuestionTextForLog = (text: any): string => {
+              if (typeof text === "string") {
+                return text.substring(0, 50);
+              }
+
+              if (text && typeof text === "object") {
+                // Prefer English side when available; falls back to combined string.
+                try {
+                  const en = (text as any).en as string | undefined;
+                  const ar = (text as any).ar as string | undefined;
+                  const combined = en && ar ? `${en} / ${ar}` : en || ar || "";
+                  return combined.substring(0, 50);
+                } catch {
+                  return String(text).substring(0, 50);
+                }
+              }
+
+              return String(text ?? "").substring(0, 50);
+            };
             let transformedPlan;
             // Priority order:
             // 1. generated_questions from approved plan (actual questions generated during approval)
@@ -655,15 +928,16 @@ export default function ConfigPage() {
             console.log("✅ Using generated_questions from approved plan");
             // Debug: Check if options are present
             const questionsWithOptions = transformedPlan.sections.flatMap(s => 
-              s.questions.filter(q => q.options && q.options.length > 0)
+              s.questions.filter((q: any) => q.options && q.options.length > 0)
             );
             console.log(`📊 Found ${questionsWithOptions.length} questions with options out of ${transformedPlan.sections.reduce((sum, s) => sum + s.questions.length, 0)} total questions`);
             if (questionsWithOptions.length > 0) {
+              const sample = questionsWithOptions[0];
               console.log("📋 Sample question with options:", {
-                text: questionsWithOptions[0].text?.substring(0, 50),
-                type: questionsWithOptions[0].type,
-                optionsCount: questionsWithOptions[0].options?.length,
-                options: questionsWithOptions[0].options?.slice(0, 3),
+                text: formatQuestionTextForLog(sample.text),
+                type: sample.type,
+                optionsCount: sample.options?.length,
+                options: sample.options?.slice(0, 3),
               });
             }
           } else {
@@ -675,7 +949,7 @@ export default function ConfigPage() {
                   // For section_brief format, create placeholder structure
                   const questionCount = page.section_brief.question_count || 0;
                   return {
-                    title: getText(page.name, userLang) || `Section ${idx + 1}`,
+                    title: getCompatiblePageTitle(page, userLang) || `Section ${idx + 1}`,
                     questions: Array.from({ length: questionCount }, (_, qIdx) => ({
                       text: `Question ${qIdx + 1} (to be generated)`,
                       type: 'text',
@@ -684,21 +958,21 @@ export default function ConfigPage() {
                   };
                 } else if (page.question_specs && page.question_specs.length > 0) {
                   return {
-                    title: getText(page.name, userLang) || `Section ${idx + 1}`,
+                    title: getCompatiblePageTitle(page, userLang) || `Section ${idx + 1}`,
                     questions: page.question_specs.map((spec) => ({
-                      text: spec.intent,
+                      text: spec.intent ?? "",
                       type: spec.question_type,
                       options: spec.options_hint && spec.options_hint.length > 0 ? spec.options_hint : undefined,
                     })),
                   };
                 } else {
                   return {
-                    title: getText(page.name, userLang) || `Section ${idx + 1}`,
+                    title: getCompatiblePageTitle(page, userLang) || `Section ${idx + 1}`,
                     questions: [],
                   };
                 }
               }),
-              suggestedName: getText(approvedPlan.plan?.title, userLang) || '',
+              suggestedName: getCompatiblePlanTitle(approvedPlan.plan, userLang),
             };
           }
         } else {
@@ -710,7 +984,7 @@ export default function ConfigPage() {
                 // For section_brief format, create placeholder structure
                 const questionCount = page.section_brief.question_count || 0;
                 return {
-                  title: getText(page.name, userLang) || `Section ${idx + 1}`,
+                  title: getCompatiblePageTitle(page, userLang) || `Section ${idx + 1}`,
                   questions: Array.from({ length: questionCount }, (_, qIdx) => ({
                     text: `Question ${qIdx + 1} (to be generated)`,
                     type: 'text',
@@ -719,34 +993,34 @@ export default function ConfigPage() {
                 };
               } else if (page.question_specs && page.question_specs.length > 0) {
                 return {
-                  title: getText(page.name, userLang) || `Section ${idx + 1}`,
+                  title: getCompatiblePageTitle(page, userLang) || `Section ${idx + 1}`,
                   questions: page.question_specs.map((spec) => ({
-                    text: spec.intent,
+                    text: spec.intent ?? "",
                     type: spec.question_type,
                     options: spec.options_hint && spec.options_hint.length > 0 ? spec.options_hint : undefined,
                   })),
                 };
               } else {
                 return {
-                  title: getText(page.name, userLang) || `Section ${idx + 1}`,
+                  title: getCompatiblePageTitle(page, userLang) || `Section ${idx + 1}`,
                   questions: [],
                 };
               }
             }),
-            suggestedName: getText(approvedPlan.plan?.title, userLang) || '',
+            suggestedName: getCompatiblePlanTitle(approvedPlan.plan, userLang),
           };
         }
 
         // Debug: Log the transformed plan before saving
         const questionsWithOptions = transformedPlan.sections.flatMap(s => 
-          s.questions.filter(q => q.options && Array.isArray(q.options) && q.options.length > 0)
+          s.questions.filter((q: any) => q.options && Array.isArray(q.options) && q.options.length > 0)
         );
         console.log("💾 About to save structure:", {
           sectionsCount: transformedPlan.sections.length,
           totalQuestions: transformedPlan.sections.reduce((sum, s) => sum + s.questions.length, 0),
           questionsWithOptionsCount: questionsWithOptions.length,
           sampleQuestion: questionsWithOptions[0] ? {
-            text: questionsWithOptions[0].text?.substring(0, 50),
+            text: formatQuestionTextForLog(questionsWithOptions[0].text),
             type: questionsWithOptions[0].type,
             optionsCount: questionsWithOptions[0].options?.length,
             options: questionsWithOptions[0].options,
@@ -765,9 +1039,15 @@ export default function ConfigPage() {
             firstOptionIsBilingual: typeof transformedPlan.sections[0]?.questions[0]?.options?.[0] === 'object' && transformedPlan.sections[0]?.questions[0]?.options?.[0] !== null && 'en' in transformedPlan.sections[0]?.questions[0]?.options?.[0],
           });
           
+          // Sync survey language with planner language so BuilderPage can correctly
+          // detect bilingual surveys via the `language` field.
+          const plannerLang = approvedPlan.plan?.language;
+          const surveyLanguage = fromPlannerLanguageCode(plannerLang || "");
+
           await updateSurvey.mutateAsync({ 
             id: surveyId, 
-            structure: transformedPlan 
+            structure: transformedPlan,
+            language: surveyLanguage,
           });
           console.log("✅ Survey structure saved successfully");
         } catch (updateError) {
@@ -802,6 +1082,16 @@ export default function ConfigPage() {
           }
         })();
       } catch (error) {
+        if (error instanceof UpdateCannotFinalizeError) {
+          toast({
+            title: "Fix broken rules first",
+            description: error.message,
+            variant: "destructive",
+          });
+          // Route user to Rules UI so they can delete broken rules.
+          setLocation(withBasePath(`/survey/${surveyId}/rules`));
+          return;
+        }
         // Error is handled by the hook's onError handler (toast notification)
         console.error("❌ Error approving plan:", error);
         // Don't navigate on error - let user see the error and try again
@@ -828,11 +1118,11 @@ export default function ConfigPage() {
           console.warn("Failed to save to localStorage:", e);
         }
       }
-      setLocation(`/builder/${surveyId}`);
+      setLocation(withBasePath(`/builder/${surveyId}`));
     }
   };
 
-  const handleBlueprintReject = async (feedback: string) => {
+  const handleBlueprintReject = async (feedback: string, coverage_revision?: import("@/lib/plannerBackend").CoverageRevisionRequest) => {
     if (!threadId) {
       console.error("❌ Cannot reject plan: threadId is missing");
       return;
@@ -840,9 +1130,7 @@ export default function ConfigPage() {
 
     try {
       // Call reject API endpoint
-      console.log("🔵 Rejecting survey plan with planner API...", threadId, feedback);
-      const rejectedPlan = await rejectSurveyPlan.mutateAsync({ thread_id: threadId, feedback });
-      console.log("✅ Plan rejected, received response:", rejectedPlan);
+      const rejectedPlan = await rejectSurveyPlan.mutateAsync({ thread_id: threadId, feedback, coverage_revision });
 
       // Update blueprint state with regenerated plan
       setBlueprint(rejectedPlan);
@@ -862,49 +1150,61 @@ export default function ConfigPage() {
     }
   };
 
+  const activeReviewPlan = currentStep === "blueprint" && isPlannerResponse(blueprint) ? blueprint.plan : undefined;
+  const reviewLanguage = activeReviewPlan ? getUserLanguagePreference(activeReviewPlan.language ?? "en",
+    reviewLocale && reviewLocale.threadId === threadId ? reviewLocale.language
+      : activeReviewPlan.language === "both" && (
+        activeReviewPlan.conflict_resolution?.language_conflict?.settings_language === "ar" ||
+        /[\u0621-\u064a]/.test(aiPrompt) || document.documentElement.lang === "ar"
+      ) ? "ar" : undefined) : undefined;
+  const arabicReview = reviewLanguage === "ar";
+  const wizardSteps = [
+    { id: "config", label: arabicReview ? "الإعداد" : "Configuration", isCompleted: currentStep !== "metadata", isActive: currentStep === "metadata" },
+    { id: "ai", label: arabicReview ? "منشئ الاستمارة" : "AI Builder", isCompleted: currentStep === "blueprint", isActive: currentStep === "ai-config" },
+    { id: "blueprint", label: arabicReview ? "مراجعة الخطة" : "Review Plan", isCompleted: false, isActive: currentStep === "blueprint" },
+    { id: "editor", label: arabicReview ? "المحرر المرئي" : "Visual Editor", isCompleted: false, isActive: false },
+    { id: "publish", label: arabicReview ? "النشر" : "Publish", isCompleted: false, isActive: false },
+  ];
+
+  const wizardShellClass = "wizard-container";
+
   return (
-    <div className="min-h-screen bg-[#F5F7FA] flex font-sans">
+    <div className="page-shell flex-col">
       <div className={cn("flex-1 flex flex-col min-w-0 transition-all duration-300", isSidebarOpen ? "pr-80" : "pr-12")}>
-        
-        {/* Top Navigation / Stepper */}
-        <header className="bg-white border-b border-border sticky top-0 z-40">
-          <div className="max-w-5xl mx-auto px-6 py-6">
-            <Stepper 
-              steps={[
-                { id: "config", label: "Configuration", isCompleted: currentStep !== "metadata", isActive: currentStep === "metadata" },
-                { id: "ai", label: "AI Builder", isCompleted: currentStep === "blueprint", isActive: currentStep === "ai-config" },
-                { id: "blueprint", label: "Review Plan", isCompleted: false, isActive: currentStep === "blueprint" },
-                { id: "editor", label: "Visual Editor", isCompleted: false, isActive: false },
-                { id: "publish", label: "Publish", isCompleted: false, isActive: false },
-              ]}
-            />
+        <header className="app-header">
+          <div className={cn(wizardShellClass, currentStep === "blueprint" ? "py-2" : "py-4")}>
+            <AppBrandHeader />
+          </div>
+          <div className={cn(wizardShellClass, "border-t border-border/60", currentStep === "blueprint" ? "pb-3" : "pb-5")}>
+            <Stepper steps={wizardSteps} language={reviewLanguage} />
           </div>
         </header>
 
-        {/* Main Content Area */}
-        <main className="flex-1 p-6 md:p-10 max-w-5xl mx-auto w-full">
+        <main className={cn("flex-1", currentStep === "blueprint" ? "py-4" : "py-6 md:py-8", wizardShellClass)}>
           <AnimatePresence mode="wait">
             
             {/* STEP 1: METADATA */}
             {currentStep === "metadata" && (
               <motion.div
                 key="metadata"
-                initial={{ opacity: 0, x: -20 }}
-                animate={{ opacity: 1, x: 0 }}
-                exit={{ opacity: 0, x: 20 }}
-                className="space-y-8"
+                initial={{ opacity: 0, y: 12 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0, y: -8 }}
+                className="grid grid-cols-1 lg:grid-cols-[1fr_minmax(260px,320px)] gap-8 items-start"
               >
-                <div className="text-center mb-10">
-                  <h1 className="text-3xl md:text-4xl font-display font-bold text-secondary mb-3">
-                    Let's start with the basics
-                  </h1>
-                  <p className="text-muted-foreground text-lg">
-                    Configure your survey details to get started.
-                  </p>
-                </div>
-
                 <Form {...form}>
-                  <form onSubmit={form.handleSubmit(handleMetadataSubmit)} className="space-y-8">
+                  <form
+                    onSubmit={form.handleSubmit(handleMetadataSubmit)}
+                    className="surface-panel p-6 md:p-8 space-y-6"
+                  >
+                    <div className="pb-2 border-b border-border/80">
+                      <h1 className="text-2xl md:text-3xl font-display font-bold text-foreground mb-2">
+                        Let&apos;s start with the basics
+                      </h1>
+                      <p className="text-muted-foreground">
+                        Configure your survey details to get started.
+                      </p>
+                    </div>
                     
                     {/* Survey Name */}
                     <FormField
@@ -912,11 +1212,11 @@ export default function ConfigPage() {
                       name="name"
                       render={({ field }) => (
                         <FormItem>
-                          <FormLabel className="text-lg font-semibold text-secondary">Survey Name</FormLabel>
+                          <FormLabel className="text-sm font-semibold text-foreground">Survey Name</FormLabel>
                           <FormControl>
                             <Input 
                               placeholder={selectedLanguage === "Bilingual" ? "Survey Name in English*" : "e.g. Employee Satisfaction Survey Q3"} 
-                              className="input-field text-lg" 
+                              className="input-field h-12"
                               {...field} 
                             />
                           </FormControl>
@@ -935,7 +1235,7 @@ export default function ConfigPage() {
                             <FormControl>
                               <Input 
                                 placeholder="Survey Name in Arabic*" 
-                                className="input-field text-lg" 
+                                className="input-field h-12"
                                 {...field} 
                               />
                             </FormControl>
@@ -951,10 +1251,10 @@ export default function ConfigPage() {
                       name="type"
                       render={({ field }) => (
                         <FormItem>
-                          <FormLabel className="text-lg font-semibold text-secondary">Survey Type</FormLabel>
+                          <FormLabel className="text-sm font-semibold text-foreground">Survey Type</FormLabel>
                           <Select onValueChange={field.onChange} defaultValue={field.value} value={field.value}>
                             <FormControl>
-                              <SelectTrigger className="text-lg h-12">
+                              <SelectTrigger className="input-field h-12">
                                 <SelectValue placeholder="Select a survey type" />
                               </SelectTrigger>
                             </FormControl>
@@ -1001,12 +1301,12 @@ export default function ConfigPage() {
                       name="language"
                       render={({ field }) => (
                         <FormItem>
-                          <FormLabel className="text-lg font-semibold text-secondary flex items-center gap-2">
-                            <Globe className="w-5 h-5 text-primary" /> Survey Language*
+                          <FormLabel className="text-sm font-semibold text-foreground flex items-center gap-2">
+                            <Globe className="w-4 h-4 text-primary" /> Survey Language
                           </FormLabel>
                           <Select onValueChange={field.onChange} value={field.value}>
                             <FormControl>
-                              <SelectTrigger className="w-full">
+                              <SelectTrigger className="input-field h-12 w-full">
                                 <SelectValue placeholder="Select a language" />
                               </SelectTrigger>
                             </FormControl>
@@ -1027,7 +1327,7 @@ export default function ConfigPage() {
                       name="collectionMode"
                       render={({ field }) => (
                         <FormItem>
-                          <FormLabel className="text-lg font-semibold text-secondary mb-4 block">
+                          <FormLabel className="text-sm font-semibold text-foreground mb-3 block">
                             Collection Mode
                           </FormLabel>
                           <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
@@ -1051,16 +1351,56 @@ export default function ConfigPage() {
                       )}
                     />
 
-                    <div className="flex justify-end pt-8 gap-4">
-                      <Button type="button" variant="ghost" className="text-muted-foreground hover:text-foreground">
-                        <Save className="w-4 h-4 mr-2" /> Save Draft
+                    <div className="space-y-2">
+                      <label className="text-sm font-semibold text-foreground flex items-center gap-2">
+                        <Sparkles className="w-4 h-4 text-primary" /> AI Model
+                      </label>
+                      <Select
+                        value={selectedModel}
+                        onValueChange={(value) => setSelectedModel(value as SurveyAiModel)}
+                      >
+                        <SelectTrigger className="input-field h-12 w-full max-w-xl">
+                          <SelectValue />
+                        </SelectTrigger>
+                        <SelectContent>
+                          <SelectItem value="gpt-oss:20b">gpt-oss:20b</SelectItem>
+                          <SelectItem value="qwen3:32b">qwen3:32b</SelectItem>
+                          <SelectItem value="gpt-5.4-mini">gpt-5.4-mini</SelectItem>
+                          <SelectItem value="gpt-5-mini">gpt-5-mini</SelectItem>
+                          <SelectItem value="gpt-5.1-codex-mini">gpt-5.1-codex-mini</SelectItem>
+                          <SelectItem value="gpt-5.3-codex">gpt-5.3-codex</SelectItem>
+                        </SelectContent>
+                      </Select>
+                      <p className="text-sm text-muted-foreground">
+                        Default: {DEFAULT_AI_MODEL}. Used when generating your survey plan.
+                      </p>
+                    </div>
+
+                    <div className="flex flex-col-reverse sm:flex-row sm:items-center sm:justify-between gap-3 pt-4 border-t border-border">
+                      <Button type="button" variant="outline" className="btn-secondary" asChild>
+                        <BaseLink href="/">Back</BaseLink>
                       </Button>
-                      <Button type="submit" className="btn-primary text-lg px-8 py-6 h-auto" disabled={createSurvey.isPending || updateSurvey.isPending}>
-                        {createSurvey.isPending ? "Creating..." : "Next Step"} <ArrowRight className="ml-2 w-5 h-5" />
+                      <Button
+                        type="submit"
+                        className="btn-primary h-12 px-8"
+                        disabled={createSurvey.isPending || updateSurvey.isPending}
+                      >
+                        {(createSurvey.isPending || updateSurvey.isPending) ? (
+                          <>
+                            <Loader2 className="w-5 h-5 mr-2 animate-spin" />
+                            Saving...
+                          </>
+                        ) : (
+                          <>
+                            Save &amp; Continue
+                            <ArrowRight className="ml-2 w-5 h-5" />
+                          </>
+                        )}
                       </Button>
                     </div>
                   </form>
                 </Form>
+                <ConfigAssistantPanel />
               </motion.div>
             )}
 
@@ -1068,23 +1408,23 @@ export default function ConfigPage() {
             {currentStep === "ai-config" && (
               <motion.div
                 key="ai-config"
-                initial={{ opacity: 0, x: -20 }}
-                animate={{ opacity: 1, x: 0 }}
-                exit={{ opacity: 0, x: 20 }}
-                className="space-y-8"
+                initial={{ opacity: 0, y: 12 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0, y: -8 }}
+                className="w-full space-y-6"
               >
-                <div className="bg-gradient-to-r from-secondary to-primary p-8 rounded-2xl text-white shadow-xl relative overflow-hidden">
-                  <Sparkles className="absolute top-4 right-4 text-white/20 w-32 h-32 rotate-12" />
-                  <h2 className="text-3xl font-display font-bold mb-2 flex items-center gap-3">
-                    <Wand2 className="w-8 h-8" /> AI Survey Architect
+                <div className="surface-panel p-6 md:p-8 border-l-4 border-l-primary">
+                  <h2 className="text-2xl md:text-3xl font-display font-bold text-foreground mb-2 flex items-center gap-3">
+                    <Wand2 className="w-7 h-7 text-primary" />
+                    AI Survey Architect
                   </h2>
-                  <p className="text-white/90 text-lg max-w-xl">
-                    Describe your goals, and our AI will construct a professional survey structure for you in seconds.
+                  <p className="text-muted-foreground">
+                    Describe your goals and we will build a professional survey structure for you.
                   </p>
                 </div>
 
-                <div className="space-y-6">
-                  {/* Example Prompts - Moved to top */}
+                <div className="surface-panel p-6 md:p-8 space-y-6">
+                  {/* Example Prompts */}
                   <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
                     {[
                       "Employee engagement survey for tech startup",
@@ -1094,7 +1434,7 @@ export default function ConfigPage() {
                       <div 
                         key={example}
                         onClick={() => setAiPrompt(example)}
-                        className="bg-white p-3 rounded-lg border border-dashed border-border hover:border-primary/50 cursor-pointer text-sm text-muted-foreground hover:text-primary hover:bg-primary/5 transition-colors flex items-center gap-2"
+                        className="bg-card p-3 rounded-xl border border-dashed border-border hover:border-primary/50 cursor-pointer text-sm text-muted-foreground hover:text-primary hover:bg-brand-mint/30 transition-colors flex items-center gap-2"
                       >
                         <Lightbulb className="w-4 h-4 flex-shrink-0" />
                         {example}
@@ -1104,51 +1444,59 @@ export default function ConfigPage() {
 
                   {/* Prompt Input */}
                   <div className="space-y-3">
-                    <label className="text-lg font-semibold text-secondary">
+                    <label className="text-lg font-semibold text-foreground">
                       Prompt Description
                     </label>
                     {/* Textarea container with toggle inside */}
                     <div className="relative">
                       <Textarea 
                         placeholder="e.g. Create a customer satisfaction survey for a luxury hotel chain focusing on check-in experience, room cleanliness, and dining options." 
-                        className="min-h-[160px] text-lg p-6 pr-24 rounded-xl border-border bg-white shadow-sm resize-none focus:ring-2 focus:ring-primary/20"
+                        className="min-h-[160px] text-base p-5 rounded-xl border-border bg-card shadow-sm resize-none focus:ring-2 focus:ring-primary/25"
                         value={aiPrompt}
-                        onChange={(e) => setAiPrompt(e.target.value)}
+                        onChange={(e) => {
+                          setAiPrompt(e.target.value);
+                          setMemoryPreflight(null);
+                        }}
                       />
-                      {/* Toggle switch and sparkle icon positioned inside textarea area at the bottom - Hidden when dialog is open */}
+                      {/* Prompt actions stay below the text area so they cannot cover its content. */}
                       {!showRephraseDialog && (
-                        <div 
-                          className="absolute bottom-4 right-4 flex items-center gap-3"
-                          style={{ 
-                            pointerEvents: 'auto',
-                            zIndex: 9999,
-                            isolation: 'isolate'
-                          }}
-                        >
-                          {/* Sparkle icon - clickable - calls Smart Rephrase API */}
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.preventDefault();
-                              e.stopPropagation();
-                              if (!isPromptEnabled || !aiPrompt.trim() || rephrasePrompt.isPending) {
-                                return;
+                        <div className="mt-3 flex flex-wrap items-center justify-between gap-3">
+                          <div className="flex items-center gap-2">
+                            <VoiceInputButton
+                              languageHint={languageHintForVoice}
+                              disabled={!isPromptEnabled}
+                              onTranscript={(t) =>
+                                setAiPrompt((prev) => (prev?.trim() ? `${prev.trim()}\n${t}` : t))
                               }
-                              handleRephraseClick();
-                            }}
-                            disabled={!isPromptEnabled || !aiPrompt.trim() || rephrasePrompt.isPending}
-                            className="relative p-1.5 rounded-md hover:bg-primary/10 active:bg-primary/20 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer bg-white shadow-md"
-                            style={{ 
-                              pointerEvents: 'auto',
-                              zIndex: 10000,
-                              position: 'relative'
-                            }}
-                            aria-label="Smart Rephrase"
-                            title="Click to rephrase prompt"
-                          >
-                            <Sparkles className={`w-5 h-5 text-primary/60 hover:text-primary transition-colors ${rephrasePrompt.isPending ? 'animate-pulse' : ''}`} />
-                          </button>
-                          <div style={{ pointerEvents: 'auto', zIndex: 10000 }}>
+                            />
+                            <SurveyMemorySuggestionButton
+                              selectedIds={selectedMemoryIds}
+                              onSelectedIdsChange={handleSelectedMemoryIdsChange}
+                            />
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                if (!isPromptEnabled || !aiPrompt.trim() || rephrasePrompt.isPending) {
+                                  return;
+                                }
+                                handleRephraseClick();
+                              }}
+                              disabled={!isPromptEnabled || !aiPrompt.trim() || rephrasePrompt.isPending}
+                              className="inline-flex h-9 w-9 items-center justify-center rounded-lg border border-border bg-card text-primary hover:bg-primary/10 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:opacity-50 disabled:cursor-not-allowed"
+                              aria-label="Smart Rephrase"
+                              title="Click to rephrase prompt"
+                            >
+                              {rephrasePrompt.isPending ? (
+                                <Loader2 className="w-4 h-4 animate-spin" />
+                              ) : (
+                                <Sparkles className="w-4 h-4" />
+                              )}
+                            </button>
+                          </div>
+
+                          <div className="flex flex-wrap items-center gap-3">
                             <Tooltip 
                               open={tooltipOpen} 
                               onOpenChange={setTooltipOpen}
@@ -1161,18 +1509,22 @@ export default function ConfigPage() {
                                   setTimeout(() => setTooltipOpen(false), 1000);
                                 }}
                               >
-                                <span className="inline-block">
+                                <span className="inline-flex items-center gap-2 rounded-lg border border-border bg-card px-3 py-2">
                                   <Switch
                                     checked={isPromptEnabled}
                                     onCheckedChange={setIsPromptEnabled}
                                     id="prompt-toggle"
+                                    aria-label="Planner mode"
                                   />
+                                  <span className="text-xs font-medium text-muted-foreground">
+                                    {isPromptEnabled ? "Planner mode" : "Fast mode"}
+                                  </span>
                                 </span>
                               </TooltipTrigger>
                               <TooltipContent 
                                 side="top" 
                                 sideOffset={8}
-                                className="bg-secondary text-secondary-foreground border border-border shadow-lg z-[10001]"
+                                className="z-50 border border-border bg-brand-navy text-white shadow-lg"
                                 onMouseEnter={() => setTooltipOpen(true)}
                                 onMouseLeave={() => {
                                   setTimeout(() => setTooltipOpen(false), 1000);
@@ -1181,40 +1533,83 @@ export default function ConfigPage() {
                                 <p className="font-semibold text-sm">{isPromptEnabled ? "planner mode" : "fast mode"}</p>
                               </TooltipContent>
                             </Tooltip>
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.preventDefault();
+                                e.stopPropagation();
+                                // Call the same handleGenerate function that the Generate button uses
+                                handleGenerate();
+                              }}
+                              disabled={
+                                (isPromptEnabled ? createSurveyPlan.isPending : generateSurveyFast.isPending) ||
+                                !aiPrompt.trim().length
+                              }
+                              className="inline-flex min-h-10 items-center gap-2 rounded-lg bg-primary px-4 py-2 text-sm font-semibold text-primary-foreground shadow-sm transition-colors hover:brightness-105 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50"
+                              aria-label="Generate"
+                              title="Generate survey"
+                            >
+                              {(isPromptEnabled ? createSurveyPlan.isPending : generateSurveyFast.isPending) ? (
+                                <>
+                                  <Loader2 className="w-4 h-4 animate-spin" />
+                                  Generating...
+                                </>
+                              ) : (
+                                <>
+                                  <Wand2 className="w-4 h-4" />
+                                  Generate
+                                </>
+                              )}
+                            </button>
                           </div>
-                          {/* Generate button - positioned in corner, vertically aligned */}
-                          {/* This button calls the same handleGenerate function as the Generate button below */}
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.preventDefault();
-                              e.stopPropagation();
-                              // Call the same handleGenerate function that the Generate button uses
-                              handleGenerate();
-                            }}
-                            disabled={
-                              (isPromptEnabled ? createSurveyPlan.isPending : generateSurveyFast.isPending) ||
-                              !aiPrompt.trim().length
-                            }
-                            className="relative px-4 py-2 rounded-md hover:bg-primary/10 active:bg-primary/20 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 disabled:opacity-50 disabled:cursor-not-allowed cursor-pointer bg-white shadow-md text-sm font-medium text-primary/60 hover:text-primary flex items-center gap-1.5"
-                            style={{ 
-                              pointerEvents: 'auto',
-                              zIndex: 10000,
-                              position: 'relative'
-                            }}
-                            aria-label="Generate"
-                            title="Generate survey"
-                          >
-                            <Wand2 className="w-4 h-4" />
-                            Generate
-                          </button>
                         </div>
                       )}
                     </div>
                     
+                    {/* Review settings — plan review + optional section (staged) review */}
+                    {isPromptEnabled && (
+                      <div className="flex flex-wrap items-center gap-x-6 gap-y-3 rounded-xl border border-border bg-card/70 px-4 py-3">
+                        <label
+                          htmlFor="review-plan-toggle"
+                          className="flex items-center gap-2.5 cursor-pointer select-none"
+                        >
+                          <Switch
+                            id="review-plan-toggle"
+                            checked={reviewPlan || reviewStages}
+                            onCheckedChange={(checked) => {
+                              setReviewPlan(checked);
+                              if (!checked) setReviewStages(false);
+                            }}
+                            disabled={reviewStages}
+                          />
+                          <span className="text-sm font-medium text-foreground">
+                            Review plan
+                          </span>
+                        </label>
+                        {(stagedReviewAvailable || reviewStages) && (
+                          <label
+                            htmlFor="review-stages-toggle"
+                            className="flex items-center gap-2.5 cursor-pointer select-none"
+                          >
+                            <Switch
+                              id="review-stages-toggle"
+                              checked={reviewStages}
+                              onCheckedChange={(checked) => {
+                                setReviewStages(checked);
+                                if (checked) setReviewPlan(true);
+                              }}
+                            />
+                            <span className="text-sm font-medium text-foreground">
+                              Review by section
+                            </span>
+                          </label>
+                        )}
+                      </div>
+                    )}
+
                     {/* Attach File - File upload field */}
                     <div className="space-y-2">
-                      <label className="text-lg font-semibold text-secondary flex items-center gap-2">
+                      <label className="text-lg font-semibold text-foreground flex items-center gap-2">
                         <Paperclip className="w-5 h-5 text-primary" /> Attach File
                       </label>
                       <div className="space-y-3">
@@ -1222,7 +1617,7 @@ export default function ConfigPage() {
                         <div className="flex items-center gap-3">
                           <label
                             htmlFor="file-upload"
-                            className="flex items-center gap-2 px-4 py-2 border border-border rounded-md bg-white hover:bg-primary/5 hover:border-primary/50 cursor-pointer transition-colors text-sm font-medium"
+                            className="flex items-center gap-2 px-4 py-2 border border-border rounded-xl bg-card hover:bg-brand-mint/40 hover:border-primary/50 cursor-pointer transition-colors text-sm font-medium"
                           >
                             <Paperclip className="w-4 h-4" />
                             Choose File
@@ -1281,15 +1676,33 @@ export default function ConfigPage() {
                       )}
                     </Button>
                   </div> */}
+
+                  <div className="flex justify-start pt-2 border-t border-border">
+                    <Button
+                      type="button"
+                      variant="outline"
+                      className="btn-secondary"
+                      onClick={() => setCurrentStep("metadata")}
+                    >
+                      Back
+                    </Button>
+                  </div>
                 </div>
               </motion.div>
             )}
 
             {/* STEP 3: BLUEPRINT REVIEW */}
             {currentStep === "blueprint" && blueprint && (
-              <BlueprintReview 
+              <BlueprintReview
+                key={threadId ?? "legacy-plan"}
                 plan={blueprint}
+                reviewLanguage={reviewLanguage}
+                onReviewLanguageChange={language => {
+                  if (threadId) setReviewLocale({ threadId, language });
+                }}
                 onApprove={handleBlueprintApprove}
+                onReviseStructure={handleBlueprintRevision}
+                prompt={aiPrompt}
                 onRetry={() => setCurrentStep("ai-config")}
                 onReject={isPlannerResponse(blueprint) && threadId ? handleBlueprintReject : undefined}
                 threadId={threadId || undefined}
@@ -1301,10 +1714,29 @@ export default function ConfigPage() {
 
           </AnimatePresence>
         </main>
+
       </div>
 
-      {/* Right Sidebar - History */}
       <HistorySidebar isOpen={isSidebarOpen} onToggle={() => setIsSidebarOpen(!isSidebarOpen)} />
+
+      <SurveyMemoryDecisionDialog
+        preflight={memoryPreflight}
+        busy={memoryContinuationBusy}
+        onCancel={() => {
+          setMemoryPreflight(null);
+          handleSelectedMemoryIdsChange([]);
+        }}
+        onContinue={async (confirmedSuggestions, selectedMemoryIdsForRequest) => {
+          if (!memoryPreflight) return;
+          handleSelectedMemoryIdsChange(selectedMemoryIdsForRequest);
+          await handleGenerate({
+            preflight: memoryPreflight,
+            promptSnapshot: memoryPromptSnapshot,
+            confirmedSuggestions,
+            selectedMemoryIds: selectedMemoryIdsForRequest,
+          });
+        }}
+      />
 
       {/* Rephrase Dialog - Shows original vs rewritten prompt with notes */}
       <Dialog open={showRephraseDialog} onOpenChange={setShowRephraseDialog}>
@@ -1340,7 +1772,7 @@ export default function ConfigPage() {
                 
                 {/* Rewrite Notes Section - Only show if notes are available */}
                 {rephrasePrompt.data.rewrite_notes && Array.isArray(rephrasePrompt.data.rewrite_notes) && rephrasePrompt.data.rewrite_notes.length > 0 && (
-                  <div className="p-4 bg-blue-50 border border-blue-200 rounded-lg">
+                  <div className="info-banner">
                     <p className="text-sm text-blue-900 font-semibold mb-2">Improvements Made:</p>
                     <ul className="list-disc list-inside space-y-1">
                       {rephrasePrompt.data.rewrite_notes.map((note: string, index: number) => (
@@ -1359,8 +1791,17 @@ export default function ConfigPage() {
               disabled={rephrasePrompt.isPending || !rephrasePrompt.data}
               className="btn-primary"
             >
-              <Sparkles className="w-4 h-4 mr-2" />
-              Use Version
+              {rephrasePrompt.isPending ? (
+                <>
+                  <Loader2 className="w-4 h-4 mr-2 animate-spin" />
+                  Applying...
+                </>
+              ) : (
+                <>
+                  <Sparkles className="w-4 h-4 mr-2" />
+                  Use Version
+                </>
+              )}
             </Button>
           </DialogFooter>
         </DialogContent>
